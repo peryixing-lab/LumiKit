@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/banner.png" alt="LumiKit 集萤" width="100%" />
+</p>
+
 # 集萤 LumiKit
 
 > HarmonyOS 原生、本地优先的个人工具工作台——把 PDF、压缩转码、表格分析、物品资产、本地表单、开发者常用转换与「材料包」一次装进手机、平板和 2in1 设备，零网络权限、零多余干扰。
