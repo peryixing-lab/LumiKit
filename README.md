@@ -2,7 +2,30 @@
   <img src="./docs/banner.png" alt="LumiKit 集萤" width="100%" />
 </p>
 
-# 集萤 LumiKit
+<h1 align="center">集萤 · LumiKit</h1>
+
+<p align="center">
+  <strong>HarmonyOS 原生、本地优先的个人工具工作台 · PDF / 压缩 / 表格分析 / 材料包 / 生态联动</strong>
+</p>
+
+<p align="center">
+  <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.LumiKit&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-%E5%8D%8E%E4%B8%BA%E5%BA%94%E7%94%A8%E5%B8%82%E5%9C%BA-CF0A2C?style=flat-square" alt="华为应用市场" /></a>
+  <a href="https://github.com/peryixing-lab/LumiKit/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LumiKit?style=flat-square&label=Release&color=2563EB" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/HarmonyOS-API%2026%20%C2%B7%20Zero%20Network-111111?style=flat-square" alt="HarmonyOS API 26 Zero Network" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+</p>
+
+<p align="center">
+  <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.LumiKit&channelId=SHARE&source=appshare"><strong>华为应用市场下载</strong></a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#这个工作台能帮你搞定什么">核心功能</a> ·
+  <a href="#安装与使用">安装与使用</a> ·
+  <a href="#从源码构建与测试">源码构建</a> ·
+  <a href="#项目结构">项目结构</a> ·
+  <a href="#开源协议">开源协议</a>
+</p>
+
+---
 
 > HarmonyOS 原生、本地优先的个人工具工作台——把 PDF、压缩转码、表格分析、物品资产、本地表单、开发者常用转换与「材料包」一次装进手机、平板和 2in1 设备，零网络权限、零多余干扰。
 
@@ -62,7 +85,7 @@
   - 独立「图片压缩」最多处理 20 张静态图，跳过无法进一步缩小的图片；文件工具保留非敏感参数与页序草稿（密码、识别正文与粘贴正文不进续接记录，文本转换需重填正文）。
   - 固定流程按「选择 → 生成 → 整理 → 大小检查 → 分享」推进（压缩未达标不标为最终成果）；回收站需永久删除才释放空间；购买凭证 OCR 只在核对后填充空白字段、不推断保修期。
 
-### 重要边界说明（当前为可构建的 1.3.0 版本，尚未完成应用市场发布验收）
+### 重要边界说明（1.3.0）
 
 - **材料包与批处理上限**：最多 30 个材料包、每包最多 20 项、清单模板最多 30 个（检查仅核对用户自填格式/大小要求，模板不记路径，解绑或删清单不删原文件）；每批最多 100 个文件、导出/分享/打包总量上限 `500 MB`；部分失败会反馈成功数与原因且保留原件，切换工作区筛选会清空选择；分享命名副本存于临时缓存供系统接收方异步读取。
 - **PDF 能力边界**：合并使用原生结构插入，因 SDK 不复制链接与批注，检测到含批注的源文件时拒绝合并以防静默丢失；拆分/提取保留选中页结构。PDF 图像压缩最多 200 页、最多四轮质量/尺寸尝试，输出静态未加密副本且体积未减小则拒绝输出；页面整理最多 200 页。
@@ -75,7 +98,15 @@
 
 ---
 
-## 构建与测试
+## 安装与使用
+
+- **华为应用市场（推荐）**：直接前往 [华为应用市场 · 集萤 LumiKit](https://appgallery.huawei.com/app/detail?id=com.lovexjy.LumiKit&channelId=SHARE&source=appshare) 获取官方签名正式版。
+- **GitHub Releases**：也可前往 [Releases](https://github.com/peryixing-lab/LumiKit/releases/latest) 查看版本发布说明与归档。
+- **生态联动**：配合 [知萤 LexiNote](https://github.com/peryixing-lab/LexiNote)（`1.2.0+`）与 [词萤 LexiGlow](https://github.com/peryixing-lab/LexiGlow)（`1.3.0+`）即可在设备本机启用跨应用联动。
+
+---
+
+## 从源码构建与测试
 
 使用 **DevEco Studio** 打开仓库根目录等待同步后运行 `entry` 即可（保留原工程 HarmonyOS **`26.0.0`** SDK 配置；公开配置不含个人签名，构建前请在 **Project Structure → Signing Configs** 配置个人调试签名，勿将证书或本机路径提交到仓库）：
 
@@ -89,7 +120,7 @@
 
 ---
 
-## 仓库地图
+## 项目结构
 
 | 路径 | 说明 |
 | :--- | :--- |
