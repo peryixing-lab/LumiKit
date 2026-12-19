@@ -13,7 +13,7 @@ const storage = {
   async getValue(key, fallback = '') { return documents.get(key) ?? fallback; },
   async setValue(key, value) { documents.set(key, value); }
 };
-let pickerUris = [], pickerNames = [], failNative = false, compressed = [], shared = [], copyFailure = '';
+let pickerUris = [], pickerNames = [], failNative = false, failShare = false, compressed = [], shared = [], copyFailure = '';
 const io = {
   OpenMode: { READ_ONLY: fs.constants.O_RDONLY, WRITE_ONLY: fs.constants.O_WRONLY, TRUNC: fs.constants.O_TRUNC, CREATE: fs.constants.O_CREAT },
   accessSync: file => fs.existsSync(file), mkdirSync: (file, recursive) => fs.mkdirSync(file, { recursive: !!recursive }),
@@ -40,7 +40,7 @@ const native = {
   } } },
   '@kit.ShareKit': { systemShare: {
     SharedData: FakeSharedData, SharePreviewMode: { DEFAULT: 0 }, SelectionMode: { SINGLE: 0, BATCH: 1 },
-    ShareController: class { constructor(data) { this.data = data; } async show(_ctx, options) { shared = [this.data.records, options]; } }
+    ShareController: class { constructor(data) { this.data = data; } async show(_ctx, options) { if (failShare) throw Error('injected share error'); shared = [this.data.records, options]; } }
   } },
   '@kit.BasicServicesKit': { zlib: { CompressLevel: { COMPRESS_LEVEL_BEST_SPEED: 1 }, async compressFile(directory, output, options) {
     compressed = fs.readdirSync(directory).map(name => [name, fs.readFileSync(path.join(directory, name), 'utf8')]);
@@ -98,6 +98,8 @@ async function make(name, content = 'fixture') {
     assert.ok(fs.existsSync(target)); assert.notEqual(target, second.path);
     const shares = fs.readdirSync(ctx.cacheDir).filter(name => name.startsWith('lumi_share_')).length;
     copyFailure = second.path; await assert.rejects(batch.share(ctx, [first, second]), /copy failure/); copyFailure = '';
+    assert.equal(fs.readdirSync(ctx.cacheDir).filter(name => name.startsWith('lumi_share_')).length, shares);
+    failShare = true; await assert.rejects(batch.share(ctx, [first]), /injected share error/); failShare = false;
     assert.equal(fs.readdirSync(ctx.cacheDir).filter(name => name.startsWith('lumi_share_')).length, shares);
   });
   await test('archives copy safe distinct names, register provenance, and always clean staging', async () => {

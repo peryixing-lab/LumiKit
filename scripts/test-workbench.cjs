@@ -29,7 +29,7 @@ const systemReminders=new Map();let reminderSequence=0;
 const nativeModules = {
  '@kit.CalendarKit': {calendarManager:{}}, '@kit.AbilityKit': {}, '@kit.ShareKit': {}, '@kit.ArkData': {},
  '@kit.CoreFileKit': {fileIo:io}, '@kit.ImageKit': {}, '@kit.PDFKit': {}, '@kit.NotificationKit': {}, '@kit.BackgroundTasksKit': {reminderAgentManager:{ReminderType:{REMINDER_TYPE_CALENDAR:1},async publishReminder(request){for(const [id,entry] of systemReminders)if(entry.notificationId===request.notificationId)systemReminders.delete(id);const id=++reminderSequence;systemReminders.set(id,request);return id;},async cancelReminder(id){if(!systemReminders.delete(id))throw {code:1700003};}}},
- '@kit.ArkTS': {util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}},
+ '@kit.ArkTS': {taskpool:{execute(fn,...args){return Promise.resolve(fn(...args));}},util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}},
  '@kit.BasicServicesKit':{zlib:{CompressFlushMode:{FINISH:4},ReturnStatus:{STREAM_END:1},async createZip(){return {
    async inflateInit2(){return 0;},async inflate(stream){const result=zlib.inflateRawSync(Buffer.from(stream.nextIn),{maxOutputLength:stream.availableOut});new Uint8Array(stream.nextOut).set(result);stream.totalOut=result.length;stream.totalIn=stream.nextIn.byteLength;this.stream=stream;return 1;},async getZStream(){return {totalIn:this.stream.totalIn,totalOut:this.stream.totalOut};},async inflateEnd(){}
  };}}}
@@ -53,7 +53,8 @@ const receipt=load('features/inventory/ReceiptCandidates.ets').receiptCandidates
 const validate=load('core/BackupValidation.ets').validateBackupDocument;
 const plain=value=>JSON.parse(JSON.stringify(value));
 let passed=0;
-async function test(name,run){await run();passed++;console.log('PASS',name);}
+const withTimeout = require('./tests/with-timeout.cjs');
+async function test(name, run) { await withTimeout(name, run); passed++; console.log('PASS', name); }
 const ctx={filesDir:path.join(scratch,'one')}; fs.mkdirSync(ctx.filesDir);
 async function make(name,body='fixture'){const p=files.outputPath(ctx,name);fs.writeFileSync(p,body);return files.register(ctx,p,name);}
 (async()=>{

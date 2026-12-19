@@ -34,7 +34,11 @@ test('scene search suggests existing tools and respects categories', () => {
   assert.ok(toolIds('报销').includes('pdf-merge'));
   assert.equal(ToolRegistry.search('报销', 'developer').length, 0);
   assert.ok(Array.from(ToolRegistry.search('报销', 'pdf')).every(tool => tool.category === 'pdf'));
-  assert.equal(TOOLS.length, 26);
+  assert.ok(toolIds('扫描文档').includes('doc-scan'));
+  assert.ok(toolIds('加水印').includes('pdf-protect'));
+  assert.ok(toolIds('PDF加密').includes('pdf-protect'));
+  assert.ok(toolIds('手写签名').includes('pdf-protect'));
+  assert.equal(TOOLS.length, 28);
   assert.equal(CATEGORIES.reduce((sum, category) => sum + category.count, 0), TOOLS.length);
 });
 
@@ -77,8 +81,10 @@ test('help keeps nine sections, unique articles, and searchable material and bat
   assert.ok(Array.from(HELP_ARTICLES).every(article => HELP_SECTIONS.some(section => section.id === article.sectionId)));
   const packs = HELP_ARTICLES.find(article => article.id === 'material-packs');
   const batch = HELP_ARTICLES.find(article => article.id === 'workspace-batch');
-  assert.ok(packs && packs.matches('清单') && packs.matches('模板'));
+  assert.ok(packs && packs.matches('清单') && packs.matches('模板') && packs.matches('一键修正'));
   assert.ok(batch && batch.matches('多选') && batch.matches('ZIP'));
+  assert.ok(HELP_ARTICLES.find(article => article.id === 'doc-scan')?.matches('裁边'));
+  assert.ok(HELP_ARTICLES.find(article => article.id === 'pdf-protect')?.matches('AES-256'));
   assert.ok(HELP_ARTICLES.find(article => article.id === 'tools').matches('缩小照片'));
 });
 

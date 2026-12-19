@@ -16,6 +16,9 @@ export class InventoryCalendar {
 
   static async sync(ctx: common.Context, desired: calendarManager.Event[],
     accountName: string = CALENDAR_ACCOUNT): Promise<void> {
+    if (!canIUse('SystemCapability.Applications.CalendarData')) {
+      throw new Error('当前设备不支持系统日历服务');
+    }
     const manager = calendarManager.getCalendarManager(ctx);
     const calendars = await manager.getAllCalendars();
     let calendar = calendars.find((entry: calendarManager.Calendar) => entry.getAccount().name === accountName &&

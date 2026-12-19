@@ -27,7 +27,8 @@ export function lumiIncomingActions(files: WorkspaceFile[]): LumiIncomingAction[
   }
   if (files.every((file: WorkspaceFile): boolean => file.mime === 'application/pdf')) {
     return files.length === 1 ? [{ title: '压缩 PDF', toolId: 'pdf-compress' },
-      { title: '整理页面', toolId: 'pdf-edit' }, { title: '保存在工作区', toolId: 'file-workspace' }] :
+      { title: '整理页面', toolId: 'pdf-edit' }, { title: '水印 / 签名 / 加密', toolId: 'pdf-protect' },
+      { title: '保存在工作区', toolId: 'file-workspace' }] :
       [{ title: '合并 PDF', toolId: 'pdf-merge' }, { title: '保存在工作区', toolId: 'file-workspace' }];
   }
   if (files.length === 1 && (files[0].mime === 'text/csv' || files[0].name.toLowerCase().endsWith('.xlsx'))) {

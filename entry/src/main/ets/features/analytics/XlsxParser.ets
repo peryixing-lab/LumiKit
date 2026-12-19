@@ -57,51 +57,92 @@ export function xlsxXmlText(text: string): string {
     });
 }
 export function xlsxAttribute(tag: string, name: string): string {
-  const match = new RegExp('(?:^|\\s)' + name + '=["\']([^"\']*)["\']').exec(tag);
-  return match ? xlsxXmlText(match[1]) : '';
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp('(?:^|\\s)' + escaped + '=(?:"([^"]*)"|\'([^\']*)\')').exec(tag);
+  if (!match) { return ''; }
+  return xlsxXmlText(match[1] !== undefined ? match[1] : (match[2] || ''));
 }
 export function xlsxSharedStrings(xml: string): string[] {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) { throw new Error('Excel XML 无效'); }
   const results: string[] = []; const pattern = /<(?:\w+:)?si(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?si>/g;
   let match = pattern.exec(xml);
   while (match) {
-    const texts = match[1].match(/<(?:\w+:)?t(?:\s[^>]*)?>[\s\S]*?<\/(?:\w+:)?t>/g) || [];
+    const cleaned = match[1].replace(/<(?:\w+:)?rPh(?:\s[^>]*)?>[\s\S]*?<\/(?:\w+:)?rPh>/g, '');
+    const texts = cleaned.match(/<(?:\w+:)?t(?:\s[^>]*)?>[\s\S]*?<\/(?:\w+:)?t>/g) || [];
     results.push(texts.map((part: string) => xlsxXmlText(part)).join('')); match = pattern.exec(xml);
   }
   return results;
 }
+function isDateFormatCode(formatCode: string): boolean {
+  const cleaned = formatCode.replace(/"[^"]*"|'[^']*'|\[[^\]]*\]|\\.|_.|\*./g, '');
+  return /(?:yyy|ddd|(?:^|[^A-Za-z])[yd]{1,2}(?:[^A-Za-z]|$)|h\s*:\s*m|m\s*:\s*s|am\/pm|a\/p)/i.test(cleaned);
+}
 export function xlsxDateStyles(xml: string): boolean[] {
   const formats = new Map<string, string>();
-  const formatPattern = /<(?:\w+:)?numFmt\s([^>]+)\/?\s*>/g; let format = formatPattern.exec(xml);
-  while (format) { formats.set(xlsxAttribute(format[1], 'numFmtId'), xlsxAttribute(format[1], 'formatCode')); format = formatPattern.exec(xml); }
+  const formatPattern = /<(?:\w+:)?numFmt(?:\s([^>]*?))?\/?>/g; let format = formatPattern.exec(xml);
+  while (format) {
+    if (format[1]) { formats.set(xlsxAttribute(format[1], 'numFmtId'), xlsxAttribute(format[1], 'formatCode')); }
+    format = formatPattern.exec(xml);
+  }
   const section = /<(?:\w+:)?cellXfs[^>]*>([\s\S]*?)<\/(?:\w+:)?cellXfs>/.exec(xml);
   if (!section) { return []; }
-  const results: boolean[] = []; const pattern = /<(?:\w+:)?xf\s([^>]+)>/g; let match = pattern.exec(section[1]);
+  const results: boolean[] = []; const pattern = /<(?:\w+:)?xf(?:\s([^>]*?))?\/?>/g; let match = pattern.exec(section[1]);
   while (match) {
-    const id = xlsxAttribute(match[1], 'numFmtId'); const custom = (formats.get(id) || '').replace(/"[^"]*"|\[[^\]]*\]|\\./g, '');
-    results.push((Number(id) >= 14 && Number(id) <= 22) || (Number(id) >= 45 && Number(id) <= 47) || /[yd]/i.test(custom));
+    const id = match[1] ? xlsxAttribute(match[1], 'numFmtId') : '';
+    const numId = id ? Number(id) : -1;
+    const custom = formats.get(id) || '';
+    const builtIn = (numId >= 14 && numId <= 22) || (numId >= 27 && numId <= 36) ||
+      (numId >= 45 && numId <= 47) || (numId >= 50 && numId <= 58);
+    results.push(builtIn || isDateFormatCode(custom));
     match = pattern.exec(section[1]);
   }
   return results;
 }
 function xlsxDate(serial: number, date1904: boolean): string {
-  if (!Number.isFinite(serial) || serial < 0 || serial > 2958465) { return serial.toString(); }
+  if (!Number.isFinite(serial) || serial < 0 || serial > 2958465) { return Number.isFinite(serial) ? serial.toString() : ''; }
+  if (serial < 1) {
+    const totalSeconds = Math.round(serial * 86400);
+    const h = Math.floor(totalSeconds / 3600) % 24;
+    const m = Math.floor((totalSeconds % 3600) / 60);
+    const s = totalSeconds % 60;
+    return h.toString().padStart(2, '0') + ':' + m.toString().padStart(2, '0') + ':' + s.toString().padStart(2, '0');
+  }
   const epoch = date1904 ? Date.UTC(1904, 0, 1) : serial < 60 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30);
   const date = new Date(epoch + Math.round(serial * 86400000));
   const iso = date.toISOString(); return iso.substring(0, 10) + (serial % 1 ? ' ' + iso.substring(11, 19) : '');
 }
 export function xlsxSheetCsv(xml: string, shared: string[], dateStyles: boolean[] = [], date1904: boolean = false): string {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) { throw new Error('Excel XML 无效'); }
+  const MAX_CSV_CHARS = 4 * 1024 * 1024;
   const rows: Map<number, Map<number, string>> = new Map<number, Map<number, string>>(); let maxColumn = 0; let minRow = 20002; let maxRow = 0;
+  let totalCellChars = 0;
   const pattern = /<(?:\w+:)?c\s([^>]*[^/])>([\s\S]*?)<\/(?:\w+:)?c>/g; let match = pattern.exec(xml);
   while (match) {
     const reference = /^([A-Z]+)([1-9]\d*)$/.exec(xlsxAttribute(match[1], 'r'));
     const type = xlsxAttribute(match[1], 't'); const raw = /<(?:\w+:)?v(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?v>/.exec(match[2]);
     let text = type === 'inlineStr' ? xlsxSharedStrings('<si>' + match[2] + '</si>')[0] || '' : raw ? xlsxXmlText(raw[1]) : '';
-    if (type === 's' && raw) { const index = Number(text); if (!Number.isInteger(index) || index < 0 || index >= shared.length) { throw new Error('Excel 共享文本索引无效'); } text = shared[index]; }
-    if (type === 'b') { text = text === '1' ? 'true' : 'false'; }
-    if (text && (!type || type === 'n') && dateStyles[Number(xlsxAttribute(match[1], 's'))]) { text = xlsxDate(Number(text), date1904); }
+    if (type === 's' && raw) {
+      const trimmed = text.trim();
+      if (trimmed.length === 0) { text = ''; }
+      else {
+        const index = Number(trimmed);
+        if (!Number.isInteger(index) || index < 0 || index >= shared.length) { throw new Error('Excel 共享文本索引无效'); }
+        text = shared[index];
+      }
+    }
+    if (type === 'b') {
+      const boolText = raw ? text.trim() : '';
+      text = boolText === '1' ? 'true' : (boolText === '0' ? 'false' : '');
+    }
+    const styleAttr = xlsxAttribute(match[1], 's');
+    const styleIndex = styleAttr.trim().length > 0 ? Number(styleAttr) : -1;
+    if (text && (!type || type === 'n') && Number.isInteger(styleIndex) && styleIndex >= 0 && dateStyles[styleIndex]) {
+      const parsedSerial = Number(text);
+      if (Number.isFinite(parsedSerial)) { text = xlsxDate(parsedSerial, date1904); }
+    }
     if (text) {
+      totalCellChars += text.length + 3;
+      if (totalCellChars > MAX_CSV_CHARS) { throw new Error('Excel 表格内容超过 4 MB 上限，请拆分工作表后导入'); }
       if (!reference) { throw new Error('Excel 单元格坐标无效'); }
       let column = 0; for (let index = 0; index < reference[1].length; index++) { column = column * 26 + reference[1].charCodeAt(index) - 64; }
       const row = Number(reference[2]);
@@ -113,13 +154,20 @@ export function xlsxSheetCsv(xml: string, shared: string[], dateStyles: boolean[
     match = pattern.exec(xml);
   }
   if (!rows.size) { return ''; }
+  if ((maxRow - minRow + 1) * maxColumn * 3 > MAX_CSV_CHARS) {
+    throw new Error('Excel 表格内容超过 4 MB 上限，请拆分工作表后导入');
+  }
   const output: string[] = [];
+  let totalOutputChars = 0;
   for (let row = minRow; row <= maxRow; row++) {
     const cells = rows.get(row); const values: string[] = [];
     for (let column = 1; column <= maxColumn; column++) {
       const text = cells?.get(column) || ''; values.push('"' + text.replace(/"/g, '""') + '"');
     }
-    output.push(values.join(','));
+    const line = values.join(',');
+    totalOutputChars += line.length + (output.length > 0 ? 2 : 0);
+    if (totalOutputChars > MAX_CSV_CHARS) { throw new Error('Excel 表格内容超过 4 MB 上限，请拆分工作表后导入'); }
+    output.push(line);
   }
   return output.join('\r\n');
 }

@@ -16,7 +16,7 @@ export class ToolCategory {
 }
 
 export const CATEGORIES: ToolCategory[] = [
-  { id: 'pdf', name: 'PDF 工具箱', caption: '让每一页，各就各位', icon: 'pdf', count: 7 },
+  { id: 'pdf', name: 'PDF 工具箱', caption: '让每一页，各就各位', icon: 'pdf', count: 9 },
   { id: 'convert', name: '格式转换', caption: '换个格式，继续创作', icon: 'convert', count: 6 },
   { id: 'inventory', name: '物品管理', caption: '珍惜拥有，井然有序', icon: 'inventory', count: 1 },
   { id: 'forms', name: '表单生成器', caption: '把想法，变成一张表', icon: 'forms', count: 1 },
@@ -25,6 +25,8 @@ export const CATEGORIES: ToolCategory[] = [
 ];
 
 export const TOOLS: ToolDescriptor[] = [
+  { id: 'doc-scan', name: '文档扫描', description: '自动裁边、透视矫正与增强，导出 PDF 或图片', category: 'pdf', icon: 'tool-doc-scan', supportedTypes: [] },
+  { id: 'pdf-protect', name: 'PDF 安全与签署', description: '添加文字水印、手写签名、设置或移除 PDF 密码', category: 'pdf', icon: 'tool-pdf-protect', supportedTypes: ['application/pdf'] },
   { id: 'pdf-compress', name: 'PDF 压缩', description: '设置目标大小，生成图像压缩副本', category: 'pdf', icon: 'tool-pdf-compress', supportedTypes: ['application/pdf'] },
   { id: 'pdf-edit', name: 'PDF 页面整理', description: '缩略图排序、旋转与删除页面', category: 'pdf', icon: 'tool-pdf-edit', supportedTypes: ['application/pdf'] },
   { id: 'image-ocr', name: '图片文字识别', description: '本机识别、核对与导出图片中的文字', category: 'convert', icon: 'tool-image-ocr', supportedTypes: ['image/*'] },
@@ -60,6 +62,8 @@ class LumiToolSearchAliases {
 
 /** Local scene vocabulary: suggestions still lead to an existing tool. */
 const TOOL_SEARCH_ALIASES: LumiToolSearchAliases[] = [
+  { toolId: 'doc-scan', phrases: ['扫描文档', '扫描合同', '扫描发票', '拍合同', '裁边矫正', '证件扫描', '纸质转PDF'] },
+  { toolId: 'pdf-protect', phrases: ['PDF水印', '加水印', '去水印', '手写签名', 'PDF签名', 'PDF加密', '设密码', '解除密码', '解密PDF', '证件防盗用', '仅供使用'] },
   { toolId: 'image-compress', phrases: ['缩小照片', '缩小图片', '照片太大', '图片太大', '减小图片体积', '压缩照片', '报名', '证件照'] },
   { toolId: 'image-convert', phrases: ['换图片格式', '换照片格式', '照片转格式', '改图片尺寸', '调整照片大小', '报名', '证件照'] },
   { toolId: 'image-ocr', phrases: ['识字', '图片提取文字', '照片提取文字', '截图提取文字', '拍照识字', '截图识字', '票据文字', '发票识别'] },

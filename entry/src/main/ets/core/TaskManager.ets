@@ -87,14 +87,17 @@ export class TaskManager {
     if (!Number.isFinite(value)) { return; }
     const now = Date.now(); const previous = TaskManager.progressAt.get(id) || 0;
     if (value < 100 && now - previous < 500) { return; }
-    TaskManager.progressAt.set(id, now);
+    let active = false;
     await TaskManager.mutate((records: TaskRecord[]) => {
       const record = records.find((task: TaskRecord) => task.id === id);
       if (record && (record.state === 'running' || record.state === 'pending')) {
+        active = true;
         record.progress = Math.max(record.progress, Math.min(100, Math.max(0, Math.round(value))));
         record.updatedAt = now;
       }
     });
+    if (active) { TaskManager.progressAt.set(id, now); }
+    else { TaskManager.progressAt.delete(id); }
   }
 
   static async complete(id: string, outputPaths: string[]): Promise<void> {
@@ -128,5 +131,13 @@ export class TaskManager {
       });
     });
     TaskManager.progressAt.clear();
+  }
+
+  static async remove(id: string): Promise<void> {
+    await TaskManager.mutate((records: TaskRecord[]) => {
+      const index = records.findIndex((task: TaskRecord) => task.id === id);
+      if (index >= 0) { records.splice(index, 1); }
+    });
+    TaskManager.progressAt.delete(id);
   }
 }

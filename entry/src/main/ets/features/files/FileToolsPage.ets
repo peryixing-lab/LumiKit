@@ -5,21 +5,25 @@ import { camera, cameraPicker } from '@kit.CameraKit';
 import { TextAreaPageScroll } from '../../core/TextAreaPageScroll';
 import { LumiBackHeader } from '../../components/LumiBackHeader';
 import { LumiHelpNavigation } from '../help/HelpNavigation';
+import { LumiDialog } from '../../core/LumiDialog';
 import { common } from '@kit.AbilityKit';
 import { taskpool } from '@kit.ArkTS';
 import { FileService, WorkspaceFile } from '../../core/FileService';
 import { StorageService } from '../../core/StorageService';
 import { TaskManager } from '../../core/TaskManager';
-import { DataEngine } from './DataEngine';
+import { DataEngine, DataTable } from './DataEngine';
+import { parseJsonTable } from './JsonTable';
 import { processFiles, ProcessingOptions } from './FileProcessor';
 import { AnalyticsRouteParam } from '../analytics/AnalyticsPage';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { preparePdfPages, LumiPdfPageEdit } from './PdfEnhancements';
+import { PdfProtectRouteParam } from './PdfSecurityModels';
 import { LumiFilePreset, validFilePreset } from './FilePresets';
 import { OcrService } from '../ocr/OcrService';
 import { FilePreview } from './FilePreview';
-import { EcosystemBridge } from '../../core/EcosystemBridge';
+import { EcosystemBridge, LumiSharedAsset } from '../../core/EcosystemBridge';
+import { isCallbackActiveForTool, LumiEcosystemCallback, parseEcosystemCallback } from '../../core/LaunchRoute';
 import { BatchFileService, LumiBatchOutcome, batchOutcomeLabel } from '../../core/BatchFileService';
 import { WorkspaceSearch } from '../../core/WorkspaceSearch';
 
@@ -35,6 +39,9 @@ export class FileToolRouteParam {
   filePaths: string[] = [];
   resume: boolean = false;
   capture: boolean = false;
+  presetTargetMB: string = '';
+  presetFormat: number = -1;
+  presetQuality: number = 0;
 }
 
 @Builder
@@ -45,6 +52,7 @@ export function fileToolBuilder() {
 @Component
 export struct FileToolsPage {
   @StorageProp('lumiBottomInset') bottomInset: number = 0;
+  @StorageProp('lumiEcosystemCallback') rawCallback: string = '';
   @State @Watch('scheduleSession') pdfPages: LumiPdfPageEdit[] = [];
   @State @Watch('scheduleSession') targetMB: string = '';
   @State presets: LumiFilePreset[] = [];
@@ -107,7 +115,7 @@ export struct FileToolsPage {
   private leavePage(): void {
     if (!this.blockBackWhileBusy()) { this.pathStack.pop(); }
   }
-  aboutToAppear(): void { this.refresh(); this.loadPresets(); }
+  aboutToAppear(): void { this.loadPresets(); }
   aboutToDisappear(): void { if (this.sessionTimer >= 0) { clearTimeout(this.sessionTimer); } this.persistSession().catch(() => {}); this.sessionReady = false; this.cleanThumbnails(); }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   private async refresh(): Promise<void> {
@@ -154,12 +162,18 @@ export struct FileToolsPage {
     const files = this.workspaceSelectedFiles();
     if (!files.length) { this.fail(new Error('请先选择文件')); return; }
     if (kind === 'tags' && !this.batchTags.split(/[,，]/).some((tag: string): boolean => !!tag.trim())) { this.fail(new Error('请填写要追加的标签，以逗号分隔')); return; }
-    if (kind === 'trash') {
-      const choice = await this.getUIContext().getPromptAction().showDialog({ title: '将所选文件移入回收站？', message: '将处理 ' + files.length.toString() + ' 个文件。关联物品、表单、材料包或未完成任务的文件会保留并说明原因。', buttons: [{ text: '取消', color: '#64748B' }, { text: '移入回收站', color: '#C44D62' }] });
-      if (choice.index !== 1) { return; }
-    }
-    this.busy = true; this.message = '正在处理所选文件…'; this.isError = false;
+    this.busy = true;
     try {
+      if (kind === 'trash') {
+        let confirmed = false;
+        try {
+          confirmed = await LumiDialog.confirm(this.getUIContext(), '将所选文件移入回收站？',
+            '将处理 ' + files.length.toString() + ' 个文件。关联物品、表单、材料包或未完成任务的文件会保留并说明原因。',
+            '移入回收站', '取消', true);
+        } catch { return; }
+        if (!confirmed) { return; }
+      }
+      this.message = '正在处理所选文件…'; this.isError = false;
       if (kind === 'share') { await BatchFileService.share(this.ctx(), files); this.message = '已打开所选文件的系统分享面板'; }
       else if (kind === 'export') { await BatchFileService.exportFiles(this.ctx(), files); this.message = '已导出 ' + files.length.toString() + ' 个文件'; }
       else if (kind === 'archive') {
@@ -199,27 +213,42 @@ export struct FileToolsPage {
   private async initializeRoute(param: FileToolRouteParam): Promise<void> {
     this.toolId = param.toolId; if (this.toolId === 'image-compress') { this.format = 1; this.quality = 80; } await this.refresh();
     try {
+      const hasPreset = !!(param.presetTargetMB || param.presetFormat >= 0 || param.presetQuality > 0);
       const paths = param.filePaths?.length ? param.filePaths : param.filePath ? [param.filePath] : [];
-      if (!paths.length && !this.isText() && this.toolId !== 'file-workspace') {
+      if (!paths.length && !hasPreset && !this.isText() && this.toolId !== 'file-workspace') {
         const draft = (await WorkbenchStore.fileSessions()).find((entry: LumiFileSession) => entry.toolId === this.toolId);
         if (draft) {
           const restored: WorkspaceFile[] = [];
           for (const path of draft.paths) { const file = this.library.find((entry: WorkspaceFile) => entry.path === path); if (file) { restored.push(file); } }
           this.selected = restored;
-          this.name = draft.name; this.pages = draft.pages; this.format = draft.format; this.quality = draft.quality;
+          this.name = draft.name; this.pages = draft.pages;
+          this.format = this.toolId === 'image-compress' && draft.format <= 0 ? 1 : draft.format;
+          this.quality = draft.quality;
           this.targetWidth = draft.targetWidth; this.targetMB = draft.targetMB; this.savedEdits = draft.edits;
           this.sessionNotice = this.selected.length === draft.paths.length ? '已恢复上次选择与设置；密码需重新输入。' : '已恢复可用文件；部分文件已移除，请检查后继续。';
           if (this.toolId === 'pdf-edit' && this.selected.length) { await this.loadPdfPages(); }
         }
       } else { for (const path of paths) { await this.resolveInitialFile(path); } }
+      if (hasPreset) {
+        if (param.presetFormat >= 0) { this.format = param.presetFormat; }
+        if (param.presetQuality > 0) { this.quality = param.presetQuality; }
+        if (param.presetTargetMB) { this.targetMB = param.presetTargetMB; }
+        this.sessionNotice = '已按快捷任务预填参数，可直接添加文件处理。';
+      }
       this.sessionReady = true;
       if (param.capture) { await this.captureImage(); }
     } catch (error) { this.fail(error as Error); this.sessionReady = true; }
   }
   private async captureImage(): Promise<void> {
+    if (this.busy) { return; }
     try {
       const result = await cameraPicker.pick(this.ctx(), [cameraPicker.PickerMediaType.PHOTO], { cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK });
-      if (result.resultUri) { const files = await FileService.importUris(this.ctx(), [result.resultUri]); this.selected = files; await this.refresh(); }
+      if ((result.resultCode === undefined || result.resultCode === 0) && result.resultUri) {
+        const files = await FileService.importUris(this.ctx(), [result.resultUri]);
+        this.output = ''; this.previewRequests = [];
+        this.selected = files;
+        await this.refresh();
+      }
     } catch (error) { this.fail(error as Error); }
   }
   private async resolveInitialFile(filePath: string): Promise<void> {
@@ -227,10 +256,16 @@ export struct FileToolsPage {
     try {
       const library = await FileService.list(this.ctx());
       const file = library.find((entry: WorkspaceFile) => entry.path === filePath);
-      if (file) { this.addFromLibrary(file); }
+      if (file) { await this.addFromLibrary(file); }
     } catch (_) { /* 文件不可用时保持初始状态 */ }
   }
   private continueTo(toolId: string, file: WorkspaceFile): void {
+    if (toolId === 'pdf-protect') {
+      const param = new PdfProtectRouteParam();
+      param.filePath = file.path;
+      this.pathStack.pushPathByName('pdf-protect', param);
+      return;
+    }
     if (toolId === 'analytics') {
       const param = new AnalyticsRouteParam();
       param.filePath = file.path;
@@ -292,10 +327,13 @@ export struct FileToolsPage {
     this.input = value;
     this.output = '';
     this.outputs = [];
+    this.previewRequests = [];
     this.message = '';
     this.isError = false;
   }
   private async pick(): Promise<void> {
+    if (this.busy) { return; }
+    this.busy = true;
     try {
       this.message = '';
       if (this.isText()) {
@@ -304,20 +342,29 @@ export struct FileToolsPage {
         const filters = this.toolId === 'file-workspace' ? [] : this.needsImage() ? ['图片|.png,.jpg,.jpeg,.webp,.heic'] : ['PDF|.pdf'];
         const max = ['pdf-merge', 'images-pdf', 'image-convert', 'image-compress', 'file-workspace'].includes(this.toolId) ? 20 : 1;
         const picked = await FileService.pickFiles(this.ctx(), filters, max);
-        if (picked.length > 0) { this.savedEdits = []; this.cleanThumbnails(); this.selected = max === 1 ? picked.slice(0, 1) : this.selected.concat(picked).slice(0, max); }
+        if (picked.length > 0) {
+          this.savedEdits = []; this.cleanThumbnails();
+          this.output = ''; this.previewRequests = [];
+          this.selected = max === 1 ? picked.slice(0, 1) : this.selected.concat(picked).slice(0, max);
+        }
       }
       await this.refresh();
     } catch (error) { this.fail(error as Error); }
+    finally { this.busy = false; }
   }
   private async addFromLibrary(file: WorkspaceFile): Promise<void> {
+    if (this.busy) { return; }
     if (this.isText()) {
       if (file.size > FileService.MAX_TEXT_BYTES) { this.fail(new Error('文本上限 4 MB')); return; }
+      this.busy = true;
       try { this.updateTextInput(await FileService.readText(this.ctx(), file.path)); this.name = file.name.replace(/\.[^.]+$/, ''); } catch (error) { this.fail(error as Error); }
+      finally { this.busy = false; }
     } else if (this.toolId === 'file-workspace') {
       if (file.mime === 'application/pdf' || file.mime.startsWith('image/')) { this.preview(file); }
     } else if (this.needsImage() ? file.mime.startsWith('image/') : file.mime === 'application/pdf') {
       if (!this.selected.some((entry: WorkspaceFile) => entry.id === file.id)) {
         this.savedEdits = []; this.cleanThumbnails();
+        this.output = ''; this.previewRequests = [];
         this.selected = ['pdf-merge', 'images-pdf', 'image-convert', 'image-compress'].includes(this.toolId) ? this.selected.concat([file]).slice(0, 20) : [file];
       }
     } else { this.fail(new Error(this.needsImage() ? '此工具需要图片文件' : '此工具需要 PDF 文件')); }
@@ -326,6 +373,7 @@ export struct FileToolsPage {
   private nextActions(file: WorkspaceFile): MenuElement[] {
     if (file.mime === 'application/pdf') {
       return [{ value: '压缩 PDF', action: () => this.continueTo('pdf-compress', file) },
+        { value: '水印 / 签名 / 加密', action: () => this.continueTo('pdf-protect', file) },
         { value: '整理页面', action: () => this.continueTo('pdf-edit', file) }, { value: '合并 PDF', action: () => this.continueTo('pdf-merge', file) },
         { value: '拆分 PDF', action: () => this.continueTo('pdf-split', file) },
         { value: '提取页面', action: () => this.continueTo('pdf-extract', file) },
@@ -365,7 +413,7 @@ export struct FileToolsPage {
       if (!this.input.trim()) { throw new Error('请导入或输入内容'); }
       if (this.input.length > FileService.MAX_TEXT_BYTES) { throw new Error('文本上限为 4 MB'); }
       if (this.toolId === 'csv-json') { this.output = DataEngine.json(DataEngine.parseCSV(this.input)); }
-      else if (this.toolId === 'json-csv') { this.output = DataEngine.csv(DataEngine.fromJSON(this.input)); }
+      else if (this.toolId === 'json-csv') { this.output = DataEngine.csv(await taskpool.execute(parseJsonTable, this.input) as DataTable); }
       else { this.output = this.input.replace(/\r\n/g, '\n'); }
       this.message = '转换完成，可预览或保存结果'; this.isError = false; return true;
     } catch (error) { this.fail(error as Error); return false; }
@@ -394,22 +442,25 @@ export struct FileToolsPage {
     const width = this.targetWidth.trim() ? Number(this.targetWidth) : 0;
     if (!Number.isInteger(width) || width < 0 || width > 8192 || (this.targetWidth.trim() !== '' && width === 0)) { this.fail(new Error('最长宽度请输入 1 至 8192 的整数，留空保持原尺寸')); return; }
     if(!['image-convert', 'image-compress'].includes(this.toolId) && !canIUse('SystemCapability.OfficeService.PDFService.Core')) { this.fail(new Error('当前设备不支持 PDF 服务，请使用支持 PDF Kit 的设备')); return; }
-    try { this.selected.forEach((file:WorkspaceFile) => FileService.assertOwned(this.ctx(),file.path)); } catch(error) { this.fail(error as Error); return; }
-    this.busy = true; this.progress = 0; this.cancelRequested = false; this.message = '正在本地处理，请稍候…'; this.isError = false; this.outputs = [];
+    const selectedSnapshot = this.selected.slice();
+    const targetMBSnapshot = Number(this.targetMB);
+    const activeToolId = this.toolId;
+    try { selectedSnapshot.forEach((file: WorkspaceFile) => FileService.assertOwned(this.ctx(), file.path)); } catch(error) { this.fail(error as Error); return; }
+    this.busy = true; this.progress = 0; this.cancelRequested = false; this.message = '正在本地处理，请稍候…'; this.isError = false; this.outputs = []; this.previewRequests = [];
     let recordId = '';
     try {
-      recordId = await TaskManager.begin(this.toolId, this.title(), this.selected.map((file: WorkspaceFile) => file.path));
+      recordId = await TaskManager.begin(activeToolId, this.title(), selectedSnapshot.map((file: WorkspaceFile) => file.path));
       await TaskManager.running(recordId);
-    const extension = this.format === 1 ? 'jpg' : this.format === 2 ? 'webp' : 'png';
-    const baseName = this.outputBaseName();
-    const names: string[] = ['image-convert', 'image-compress'].includes(this.toolId) ? this.selected.map((_file: WorkspaceFile, index: number) => baseName + '_' + (index + 1).toString() + '.' + extension) : [baseName + (['pdf-split','pdf-images'].includes(this.toolId) ? '' : '.pdf')];
-    const paths = names.map((name: string) => FileService.outputPath(this.ctx(), name));
-    const options: ProcessingOptions = { tool: this.toolId, inputs: this.selected.map((file: WorkspaceFile) => file.path), outputs: paths,
-      pages: this.pages, quality: Math.round(this.quality), width: width, format: 'image/' + (extension === 'jpg' ? 'jpeg' : extension), password: this.password, targetBytes: Number(this.targetMB) * 1024 * 1024,
-      // TaskPool cannot serialize ArkUI state proxies, including an empty @State array.
-      editPages: this.pdfPages.map((page: LumiPdfPageEdit): LumiPdfPageEdit => ({
-        original: page.original, rotation: page.rotation, thumbnail: page.thumbnail
-      })) };
+      const extension = this.format === 1 ? 'jpg' : this.format === 2 ? 'webp' : 'png';
+      const baseName = this.outputBaseName();
+      const names: string[] = ['image-convert', 'image-compress'].includes(activeToolId) ? selectedSnapshot.map((_file: WorkspaceFile, index: number) => baseName + '_' + (index + 1).toString() + '.' + extension) : [baseName + (['pdf-split', 'pdf-images'].includes(activeToolId) ? '' : '.pdf')];
+      const paths = names.map((name: string) => FileService.outputPath(this.ctx(), name));
+      const options: ProcessingOptions = { tool: activeToolId, inputs: selectedSnapshot.map((file: WorkspaceFile) => file.path), outputs: paths,
+        pages: this.pages, quality: Math.round(this.quality), width: width, format: 'image/' + (extension === 'jpg' ? 'jpeg' : extension), password: this.password, targetBytes: targetMBSnapshot * 1024 * 1024,
+        // TaskPool cannot serialize ArkUI state proxies, including an empty @State array.
+        editPages: this.pdfPages.map((page: LumiPdfPageEdit): LumiPdfPageEdit => ({
+          original: page.original, rotation: page.rotation, thumbnail: page.thumbnail
+        })) };
       this.currentTask = new taskpool.Task(processFiles, options);
       this.canCancel = true;
       const currentRecordId = recordId;
@@ -421,26 +472,26 @@ export struct FileToolsPage {
       const files: WorkspaceFile[] = [];
       for (let index = 0; index < results.length; index++) {
         const path = results[index];
-        const resultName = ['image-convert', 'image-compress'].includes(this.toolId) ? names[paths.indexOf(path)] : path.substring(path.lastIndexOf('/') + 1).replace(/^\d+_\d+_/, '');
+        const resultName = ['image-convert', 'image-compress'].includes(activeToolId) ? names[paths.indexOf(path)] : path.substring(path.lastIndexOf('/') + 1).replace(/^\d+_\d+_/, '');
         files.push(await FileService.register(this.ctx(), path, resultName));
       }
-      for (const file of files) { file.sourcePaths = ['image-convert', 'image-compress'].includes(this.toolId) ? [this.selected[paths.indexOf(file.path)].path] : this.selected.map((source: WorkspaceFile) => source.path); file.role = 'final'; await FileService.updateDetails(this.ctx(), file); }
+      for (const file of files) { file.sourcePaths = ['image-convert', 'image-compress'].includes(activeToolId) ? [selectedSnapshot[paths.indexOf(file.path)].path] : selectedSnapshot.map((source: WorkspaceFile) => source.path); file.role = 'final'; await FileService.updateDetails(this.ctx(), file); }
       await TaskManager.complete(recordId, results);
       await this.clearSession();
       this.outputs = files; this.message = '处理完成 · ' + files.length.toString() + ' 个结果已保存到工作区';
-      if (this.toolId === 'image-compress' && files.length) {
-        const before = files.reduce((sum: number, file: WorkspaceFile) => sum + this.selected[paths.indexOf(file.path)].size, 0);
+      if (activeToolId === 'image-compress' && files.length) {
+        const before = files.reduce((sum: number, file: WorkspaceFile) => sum + selectedSnapshot[paths.indexOf(file.path)].size, 0);
         const after = files.reduce((sum: number, file: WorkspaceFile) => sum + file.size, 0);
         this.message = '已压缩 ' + files.length.toString() + ' 张：' + FileService.sizeLabel(before) + ' → ' + FileService.sizeLabel(after) + '，减少 ' + Math.round((1 - after / before) * 100).toString() + '%。原图已保留。';
-        if (files.length < this.selected.length) { this.message += '跳过 ' + (this.selected.length - files.length).toString() + ' 张未能进一步缩小的图片。'; }
-        const overTarget = files.filter((file: WorkspaceFile) => Number(this.targetMB) > 0 && file.size > Number(this.targetMB) * 1024 * 1024).length;
+        if (files.length < selectedSnapshot.length) { this.message += '跳过 ' + (selectedSnapshot.length - files.length).toString() + ' 张未能进一步缩小的图片。'; }
+        const overTarget = files.filter((file: WorkspaceFile) => targetMBSnapshot > 0 && file.size > targetMBSnapshot * 1024 * 1024).length;
         if (overTarget) { this.message += overTarget.toString() + ' 张尚未达到目标大小，可调整设置后重试。'; }
       }
-      if (this.toolId === 'pdf-compress' && files.length) {
-        this.message = '压缩前 ' + FileService.sizeLabel(this.selected[0].size) + ' → 压缩后 ' + FileService.sizeLabel(files[0].size) + '，减少 ' + Math.round((1 - files[0].size / this.selected[0].size) * 100).toString() + '%。';
-        if (Number(this.targetMB) > 0 && files[0].size > Number(this.targetMB) * 1024 * 1024) { this.message += '尚未达到目标大小，可调整质量后重试。'; }
+      if (activeToolId === 'pdf-compress' && files.length) {
+        this.message = '压缩前 ' + FileService.sizeLabel(selectedSnapshot[0].size) + ' → 压缩后 ' + FileService.sizeLabel(files[0].size) + '，减少 ' + Math.round((1 - files[0].size / selectedSnapshot[0].size) * 100).toString() + '%；输出已转为静态图像且未加密。';
+        if (targetMBSnapshot > 0 && files[0].size > targetMBSnapshot * 1024 * 1024) { this.message += '尚未达到目标大小，可调整质量后重试。'; }
       }
-      await StorageService.addHistory(this.toolId, this.title(), this.selected.length.toString() + ' 个输入 · ' + files.length.toString() + ' 个输出', files[0]?.path || '');
+      await StorageService.addHistory(activeToolId, this.title(), selectedSnapshot.length.toString() + ' 个输入 · ' + files.length.toString() + ' 个输出', files[0]?.path || '');
       await this.refresh();
     } catch (error) {
       this.fail(error as Error);
@@ -452,17 +503,21 @@ export struct FileToolsPage {
     finally { this.busy = false; this.canCancel = false; this.currentTask = undefined; this.cancelRequested = false; }
   }
   private async saveText(): Promise<void> {
+    if (this.busy) { return; }
+    this.busy = true;
     try {
       const suffix = this.toolId === 'csv-json' ? '.json' : this.toolId === 'json-csv' ? '.csv' : this.toolId === 'image-ocr' ? '.txt' : this.format === 0 ? '.md' : '.txt';
       const outputName = this.outputBaseName() + suffix;
       const path = await FileService.writeText(this.ctx(), outputName, this.output);
       const file = await FileService.list(this.ctx()); this.outputs = file.filter((entry: WorkspaceFile) => entry.path === path);
       for (const result of this.outputs) { result.role = 'final'; result.sourcePaths = this.selected.map((source: WorkspaceFile) => source.path); await FileService.updateDetails(this.ctx(), result); }
-      await this.clearSession();
       await FileService.exportFile(this.ctx(), path, outputName);
+      await this.clearSession();
+      await this.refresh();
       await StorageService.addHistory(this.toolId, this.title(), '已导出 ' + outputName, path);
       this.message = '文件已导出'; this.isError = false;
     } catch (error) { this.fail(error as Error); }
+    finally { this.busy = false; }
   }
   private async exportResult(file: WorkspaceFile): Promise<void> {
     try { await FileService.exportFile(this.ctx(), file.path, file.name); this.message = '已导出 ' + file.name; this.isError = false; }
@@ -482,6 +537,7 @@ export struct FileToolsPage {
     this.selectedPresetId = preset.id; this.presetName = preset.name;
   }
   private async savePreset(): Promise<void> {
+    if (this.busy) { return; }
     const preset = new LumiFilePreset(); preset.id = this.selectedPresetId || Date.now().toString(); preset.name = this.presetName.trim();
     preset.tool = this.toolId; preset.format = this.format; preset.quality = this.quality; preset.width = this.targetWidth; preset.targetMB = this.targetMB;
     if (!validFilePreset(preset)) { this.fail(new Error('请填写 1–40 字的预设名，并检查宽度和目标大小')); return; }
@@ -491,6 +547,7 @@ export struct FileToolsPage {
     catch (error) { this.fail(error as Error); }
   }
   private async deletePreset(): Promise<void> {
+    if (this.busy) { return; }
     try { const next = this.presets.filter((entry: LumiFilePreset) => entry.id !== this.selectedPresetId); await StorageService.setValue('file.presets', JSON.stringify(next)); this.presets = next; this.selectedPresetId = ''; this.presetName = ''; }
     catch (error) { this.fail(error as Error); }
   }
@@ -524,40 +581,99 @@ export struct FileToolsPage {
     });
   }
   private async recognizeImage(): Promise<void> {
+    if (this.busy) { return; }
     if (!this.selected.length) { this.fail(new Error('请先选择图片')); return; }
-    this.busy = true; this.output = ''; let recordId = '';
+    this.busy = true; this.progress = 0; this.canCancel = false;
+    this.message = '正在识别图片文字…'; this.isError = false;
+    this.output = ''; this.outputs = []; this.previewRequests = [];
+    let recordId = '';
+    const imagePath = this.selected[0].path;
     try {
-      FileService.assertOwned(this.ctx(), this.selected[0].path);
-      recordId = await TaskManager.begin('image-ocr', '图片文字识别', [this.selected[0].path]); await TaskManager.running(recordId);
-      this.output = await OcrService.recognize(this.selected[0].path);
+      FileService.assertOwned(this.ctx(), imagePath);
+      recordId = await TaskManager.begin('image-ocr', '图片文字识别', [imagePath]); await TaskManager.running(recordId);
+      this.output = await OcrService.recognize(imagePath);
       await TaskManager.complete(recordId, []); this.message = '识别完成，请对照原图核对，可编辑、复制或保存文字。'; this.isError = false;
-    } catch (error) { this.fail(error as Error); if (recordId) { await TaskManager.fail(recordId, this.message); } }
+    } catch (error) {
+      this.fail(error as Error);
+      if (recordId) {
+        try { await TaskManager.fail(recordId, this.message); }
+        catch (_) { this.message += '；任务状态未能保存'; }
+      }
+    }
     finally { this.busy = false; }
   }
   private async copyOcr(): Promise<void> {
     try { await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.output)); this.message = '识别文字已复制'; this.isError = false; }
     catch (error) { this.fail(error as Error); }
   }
-  private async shareOcrToLexiNote(): Promise<void> {
+  private activeOcrCallback(): LumiEcosystemCallback | undefined {
+    const cb = parseEcosystemCallback(this.rawCallback);
+    return isCallbackActiveForTool(cb, this.toolId) ? cb : undefined;
+  }
+  private hasOcrCallback(): boolean {
+    return this.toolId === 'image-ocr' && this.activeOcrCallback() !== undefined;
+  }
+  private ocrCallbackLabel(): string {
+    const cb = this.activeOcrCallback();
+    return cb && cb.noteTitle ? cb.noteTitle : '当前笔记';
+  }
+  private clearOcrCallback(): void {
+    AppStorage.setOrCreate('lumiEcosystemCallback', '');
+  }
+  private buildOcrImageAsset(): LumiSharedAsset[] {
+    if (!this.selected.length || !this.selected[0].path) { return []; }
+    const asset = new LumiSharedAsset();
+    asset.placeholder = 'lumikit-asset://ocr-source';
+    asset.path = this.selected[0].path;
+    asset.fileName = this.selected[0].name || 'ocr_source.jpg';
+    asset.mime = this.selected[0].mime || FileService.mime(asset.fileName);
+    return [asset];
+  }
+  private async insertOcrToLexiNote(): Promise<void> {
+    const cb = this.activeOcrCallback();
+    if (!cb || this.busy || !this.output.trim()) { return; }
+    this.busy = true;
     try {
-      const baseTitle = this.outputBaseName();
-      const md = EcosystemBridge.buildOcrNoteMarkdown(baseTitle, this.output, this.selected[0]?.name || '');
-      await EcosystemBridge.shareMarkdownToLexiNote(this.ctx(), baseTitle, md, this.toolId, '沉淀识别文字到知萤笔记');
-      await this.refresh();
-      this.message = '已生成双链 Markdown 并保存在工作区，可在分享面板选择「知萤」';
+      const assets = this.buildOcrImageAsset();
+      const placeholder = assets.length > 0 ? assets[0].placeholder : '';
+      const md = EcosystemBridge.buildOcrInsertMarkdown(this.output, this.selected[0]?.name || '', placeholder);
+      await EcosystemBridge.insertIntoLexiNote(this.ctx(), cb, md, this.toolId, '识别文字插回知萤当前笔记', assets);
+      this.clearOcrCallback();
+      this.message = '已将识别文字插回知萤《' + (cb.noteTitle || '当前笔记') + '》';
       this.isError = false;
     } catch (error) {
       this.fail(error as Error);
-    }
+    } finally { this.busy = false; }
+  }
+  private async shareOcrToLexiNote(): Promise<void> {
+    if (this.busy) { return; }
+    this.busy = true;
+    try {
+      const baseTitle = this.outputBaseName();
+      const assets = this.buildOcrImageAsset();
+      const placeholder = assets.length > 0 ? assets[0].placeholder : '';
+      const md = EcosystemBridge.buildOcrNoteMarkdown(baseTitle, this.output, this.selected[0]?.name || '', undefined, placeholder,
+        EcosystemBridge.workspaceSourceId(this.selected[0]?.id || ''));
+      await EcosystemBridge.shareMarkdownToLexiNote(this.ctx(), baseTitle, md, this.toolId, '沉淀识别文字到知萤笔记', assets);
+      await this.refresh();
+      this.message = assets.length > 0
+        ? '已将原图与识别文字同步至知萤（保留你的手写批注）'
+        : '已生成双链 Markdown 并同步至知萤';
+      this.isError = false;
+    } catch (error) {
+      this.fail(error as Error);
+    } finally { this.busy = false; }
   }
   private async sendOcrToLexiGlow(asArticle: boolean): Promise<void> {
+    if (this.busy) { return; }
+    this.busy = true;
     try {
       await EcosystemBridge.openInLexiGlow(this.ctx(), this.outputBaseName(), this.output, asArticle);
       this.message = asArticle ? '已发送至词萤伴读' : '已发送至词萤提取生词';
       this.isError = false;
     } catch (error) {
       this.fail(error as Error);
-    }
+    } finally { this.busy = false; }
   }
 
   @Builder
@@ -575,8 +691,11 @@ export struct FileToolsPage {
               Button('删除').fontSize(12).enabled(this.pdfPages.length > 1 && !this.busy).onClick(() => { this.pdfPages = this.pdfPages.filter((entry: LumiPdfPageEdit) => entry.original !== page.original); })
             }
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        }.draggable(!this.busy).onDragStart(() => { this.draggedPage = page.original; }).onDrop(() => {
-          this.movePdf(this.pdfPages.findIndex((entry: LumiPdfPageEdit) => entry.original === this.draggedPage), index);
+        }.draggable(!this.busy).onDragStart(() => { if (!this.busy) { this.draggedPage = page.original; } }).onDrop(() => {
+          if (!this.busy && this.draggedPage >= 0) {
+            this.movePdf(this.pdfPages.findIndex((entry: LumiPdfPageEdit) => entry.original === this.draggedPage), index);
+          }
+          this.draggedPage = -1;
         }).width('100%').padding(12).backgroundColor($r('app.color.surface')).borderRadius(16)
       }, (page: LumiPdfPageEdit, pageIndex: number) => page.original.toString() + '_' + page.rotation.toString() + '_' + pageIndex.toString())
     }.width('100%')
@@ -587,7 +706,8 @@ export struct FileToolsPage {
   }
   @Builder
   private resultRow(file: WorkspaceFile, workspace: boolean) {
-    LumiResultCard({ file: file, onChanged: () => { this.refresh(); }, actions: this.nextActions(file),
+    LumiResultCard({ file: file, hasParentContext: true, parentCollections: this.collections, parentFiles: this.library,
+      onChanged: () => { this.refresh(); }, actions: this.nextActions(file),
       selectable: workspace, selecting: workspace && this.workspaceSelecting,
       selectionChecked: this.workspaceSelection.includes(file.path),
       onSelect: () => { this.selectWorkspaceFile(file); }, onLongSelect: () => { this.selectWorkspaceFile(file); } })
@@ -658,9 +778,18 @@ export struct FileToolsPage {
             ForEach(this.visibleLibrary().slice(0, this.libraryLimit), (file: WorkspaceFile) => { this.resultRow(file, true) }, (file: WorkspaceFile) => JSON.stringify(file))
             if (this.visibleLibrary().length > this.libraryLimit) { Button('显示更多').onClick(() => { this.libraryLimit += 20; }) }
           } else {
+            if (this.hasOcrCallback()) {
+              Row({ space: 10 }) {
+                Column({ space: 4 }) {
+                  Text('知萤联动 · 识别后插回《' + this.ocrCallbackLabel() + '》').fontSize(13).fontWeight(FontWeight.Bold).fontColor($r('app.color.brand'))
+                  Text('识别完成并核对文字后，点下方按钮直接插回当前光标处。').fontSize(11).lineHeight(17).fontColor($r('app.color.text_secondary'))
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button('取消', { buttonStyle: ButtonStyleMode.TEXTUAL }).id('ocr-cancel-callback').fontSize(12).fontColor($r('app.color.text_secondary')).enabled(!this.busy).onClick(() => { this.clearOcrCallback(); })
+              }.padding(14).width('100%').backgroundColor($r('app.color.brand_soft')).borderRadius(16)
+            }
             if (this.sessionNotice) {
               Text(this.sessionNotice).fontSize(12).fontColor($r('app.color.brand')).width('100%')
-              Button('清除本次草稿', { buttonStyle: ButtonStyleMode.TEXTUAL }).enabled(!this.busy).onClick(() => { this.selected = []; this.cleanThumbnails(); this.clearSession(); })
+              Button('清除本次草稿', { buttonStyle: ButtonStyleMode.TEXTUAL }).enabled(!this.busy).onClick(() => { this.selected = []; this.output = ''; this.previewRequests = []; this.cleanThumbnails(); this.clearSession(); })
             }
             this.sectionLabel(this.isText() ? '从一份文本开始' : '从一份文件开始', this.isText() ? '导入 UTF-8 文本，或直接粘贴内容。' : '原文件保持只读，处理结果生成独立副本。每批最多 20 个文件。')
             Row({ space: 10 }) {
@@ -670,11 +799,11 @@ export struct FileToolsPage {
             if (this.showLibrary) {
               Column({ space: 8 }) {
                 if (this.library.length === 0) { Text('还没有工作区文件').fontColor($r('app.color.text_secondary')).padding(16) }
-                ForEach(this.library.slice(0, 30), (file: WorkspaceFile) => { Text(file.name).fontSize(14).fontColor($r('app.color.text_primary')).padding(14).width('100%').backgroundColor($r('app.color.surface')).borderRadius(12).onClick(() => this.addFromLibrary(file)) }, (file: WorkspaceFile) => file.id)
+                ForEach(this.library.slice(0, 30), (file: WorkspaceFile) => { Text(file.name).fontSize(14).fontColor($r('app.color.text_primary')).padding(14).width('100%').backgroundColor($r('app.color.surface')).borderRadius(12).enabled(!this.busy).onClick(() => this.addFromLibrary(file)) }, (file: WorkspaceFile) => file.id)
               }.width('100%')
             }
             if (this.isText()) {
-              TextArea({ text: this.input, placeholder: this.toolId === 'json-csv' ? '[{"姓名":"小林","城市":"杭州"}]' : this.toolId === 'csv-json' ? '姓名,城市\n小林,杭州' : '输入或粘贴 TXT / Markdown 文本' }).id('file-text-input').attributeModifier(this.inputScroll).height(210).fontSize(14).fontColor($r('app.color.text_primary')).backgroundColor($r('app.color.surface')).borderRadius(18).onChange((value: string) => { this.updateTextInput(value); })
+              TextArea({ text: this.input, placeholder: this.toolId === 'json-csv' ? '[{"姓名":"小林","城市":"杭州"}]' : this.toolId === 'csv-json' ? '姓名,城市\n小林,杭州' : '输入或粘贴 TXT / Markdown 文本' }).id('file-text-input').attributeModifier(this.inputScroll).height(210).fontSize(14).fontColor($r('app.color.text_primary')).backgroundColor($r('app.color.surface')).borderRadius(18).enabled(!this.busy).onChange((value: string) => { this.updateTextInput(value); })
               Text(this.toolId === 'text-convert' ? 'TXT 与 Markdown 转换只改变文件格式与换行，不重建富文本排版。' : 'CSV 首行为字段名，空字段和数值均保留为字符串；JSON 仅接受扁平对象数组，null 与缺失值导出为空单元格。').fontSize(12).fontColor($r('app.color.text_secondary')).lineHeight(20).width('100%')
             } else {
               ForEach(this.selected, (file: WorkspaceFile, index: number) => {
@@ -690,7 +819,7 @@ export struct FileToolsPage {
                     SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([$r('app.color.text_secondary')])
                   }.id('file-remove-' + file.id).width(34).height(34).padding(0).flexShrink(0)
                     .backgroundColor($r('app.color.soft_surface')).accessibilityText('移除文件')
-                    .onClick(() => { this.cleanThumbnails(); this.selected = this.selected.filter((entry: WorkspaceFile) => entry.id !== file.id); }).enabled(!this.busy)
+                    .onClick(() => { this.cleanThumbnails(); this.output = ''; this.previewRequests = []; this.selected = this.selected.filter((entry: WorkspaceFile) => entry.id !== file.id); }).enabled(!this.busy)
                 }.padding(14).width('100%').backgroundColor($r('app.color.surface')).borderRadius(16)
               }, (file: WorkspaceFile) => file.id)
               if (this.selected.length > 0 && !this.needsImage()) { Button('预览第一份 PDF').fontSize(13).backgroundColor($r('app.color.brand_soft')).fontColor($r('app.color.brand')).onClick(() => this.preview(this.selected[0])).enabled(!this.busy) }
@@ -704,42 +833,54 @@ export struct FileToolsPage {
                 Text(this.outputNameHint()).id('file-result-name-hint').fontSize(11).lineHeight(18).fontColor($r('app.color.text_secondary')).width('100%')
               }.width('100%')
               if (this.toolId === 'image-compress') {
-                Select([{ value: 'JPEG · 小巧通用' }, { value: 'WebP · 保留透明' }]).selected(this.format === 2 ? 1 : 0).value(this.format === 2 ? 'WebP · 保留透明' : 'JPEG · 小巧通用').onSelect((index: number) => { this.format = index === 1 ? 2 : 1; }).width('100%')
-                TextInput({ text: this.targetWidth, placeholder: '最大宽度 / px，留空保持原宽度' }).id('image-compress-width').type(InputType.Number).onChange((text: string) => { this.targetWidth = text; })
-                TextInput({ text: this.targetMB, placeholder: '每张目标大小 / MB，可留空，例如 0.5' }).id('image-compress-target').type(InputType.NUMBER_DECIMAL).onChange((text: string) => { this.targetMB = text; })
+                Select([{ value: 'JPEG · 小巧通用' }, { value: 'WebP · 保留透明' }]).selected(this.format === 2 ? 1 : 0).value(this.format === 2 ? 'WebP · 保留透明' : 'JPEG · 小巧通用').enabled(!this.busy).onSelect((index: number) => { this.format = index === 1 ? 2 : 1; }).width('100%')
+                TextInput({ text: this.targetWidth, placeholder: '最大宽度 / px，留空保持原宽度' }).id('image-compress-width').type(InputType.Number).enabled(!this.busy).onChange((text: string) => { this.targetWidth = text; })
+                TextInput({ text: this.targetMB, placeholder: '每张目标大小 / MB，可留空，例如 0.5' }).id('image-compress-target').type(InputType.NUMBER_DECIMAL).enabled(!this.busy).onChange((text: string) => { this.targetMB = text; })
                 Text('设置目标后会逐步降低质量和尺寸，优先保留更清晰的结果。未达目标会明确提示；不会保存比原图更大的副本。JPEG 不保留透明，透明图片请选择 WebP。仅处理静态图片。').fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
               }
               if (this.toolId === 'image-convert') {
-                Select([{value:'PNG · 无损透明'},{value:'JPEG · 小巧通用'},{value:'WebP · 高效压缩'}]).selected(this.format).value(['PNG · 无损透明','JPEG · 小巧通用','WebP · 高效压缩'][this.format]).onSelect((index:number) => { this.format = index; }).width('100%')
-                TextInput({text:this.targetWidth,placeholder:'输出宽度（px，可留空）'}).type(InputType.Number).fontSize(13).backgroundColor($r('app.color.soft_surface')).onChange((value:string) => { this.targetWidth = value; })
+                Select([{value:'PNG · 无损透明'},{value:'JPEG · 小巧通用'},{value:'WebP · 高效压缩'}]).selected(this.format).value(['PNG · 无损透明','JPEG · 小巧通用','WebP · 高效压缩'][this.format]).enabled(!this.busy).onSelect((index:number) => { this.format = index; }).width('100%')
+                TextInput({text:this.targetWidth,placeholder:'输出宽度（px，可留空）'}).type(InputType.Number).fontSize(13).backgroundColor($r('app.color.soft_surface')).enabled(!this.busy).onChange((value:string) => { this.targetWidth = value; })
                 Text('宽度最大 8192 px，留空保留原始尺寸。').fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
               }
               if ((this.needsImage() && this.toolId !== 'image-ocr') || this.toolId === 'pdf-compress') {
                 Text('编码质量  ' + Math.round(this.quality).toString() + '%').fontSize(13).fontColor($r('app.color.text_secondary')).width('100%')
-                Slider({value:this.quality,min:1,max:100,step:1}).selectedColor($r('app.color.brand')).onChange((value:number) => { this.quality = value; }).width('100%')
+                Slider({value:this.quality,min:1,max:100,step:1}).selectedColor($r('app.color.brand')).enabled(!this.busy).onChange((value:number) => { this.quality = value; }).width('100%')
                 Text(this.toolId === 'images-pdf' ? '每张图片生成一张 A4 页面，等比居中。' : this.toolId === 'image-compress' ? '质量越低，文件通常越小。请预览清晰度后使用；重新编码不保证保留拍摄信息。' : '仅缩小、不放大；JPEG 不保留透明通道。HEIC 解码与 WebP 编码以设备支持为准。PNG 质量参数不影响无损输出。').fontSize(11).fontColor($r('app.color.text_secondary')).lineHeight(18)
               }
               if (this.toolId === 'pdf-compress') {
-                TextInput({ text: this.targetMB, placeholder: '目标大小 / MB（可留空，例如 2）' }).id('pdf-target-mb').type(InputType.NUMBER_DECIMAL).onChange((text: string) => { this.targetMB = text; })
-                Text('图像压缩会把每页转为图片，文字不再可选中，链接、批注和表单不再交互。请保留原件，并预览核对清晰度；目标大小受内容影响。').fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
+                TextInput({ text: this.targetMB, placeholder: '目标大小 / MB（可留空，例如 2）' }).id('pdf-target-mb').type(InputType.NUMBER_DECIMAL).enabled(!this.busy).onChange((text: string) => { this.targetMB = text; })
+                Text('图像压缩会把每页转为图片，文字不再可选中，链接、批注和表单不再交互；输出未加密。请保留原件，并预览核对清晰度；目标大小受内容影响。').fontSize(12).lineHeight(20).fontColor($r('app.color.text_secondary')).width('100%')
               }
               if (['image-convert', 'image-compress', 'images-pdf', 'pdf-compress'].includes(this.toolId)) {
-                if (this.toolId === 'image-convert') { Button('邮件图片：JPEG / 1280px / 75%').fontSize(12).onClick(() => { this.format = 1; this.targetWidth = '1280'; this.quality = 75; this.selectedPresetId = ''; this.presetName = '邮件图片'; }) }
+                if (this.toolId === 'image-convert') { Button('邮件图片：JPEG / 1280px / 75%').fontSize(12).enabled(!this.busy).onClick(() => { this.format = 1; this.targetWidth = '1280'; this.quality = 75; this.selectedPresetId = ''; this.presetName = '邮件图片'; }) }
                 ForEach(this.presets.filter((entry: LumiFilePreset) => entry.tool === this.toolId), (preset: LumiFilePreset) => {
-                  Button('预设 · ' + preset.name).fontSize(12).onClick(() => this.applyPreset(preset))
+                  Button('预设 · ' + preset.name).fontSize(12).enabled(!this.busy).onClick(() => this.applyPreset(preset))
                 }, (preset: LumiFilePreset) => preset.id)
-                TextInput({ text: this.presetName, placeholder: '预设名称' }).maxLength(40).onChange((text: string) => { this.presetName = text; })
+                TextInput({ text: this.presetName, placeholder: '预设名称' }).maxLength(40).enabled(!this.busy).onChange((text: string) => { this.presetName = text; })
                 Row({ space: 8 }) {
-                  Button('保存预设').onClick(() => this.savePreset())
-                  Button('另存预设').onClick(() => { this.selectedPresetId = ''; this.savePreset(); })
-                  if (this.selectedPresetId) { Button('删除预设').onClick(() => this.deletePreset()) }
+                  Button('保存预设').enabled(!this.busy).onClick(() => this.savePreset())
+                  Button('另存预设').enabled(!this.busy).onClick(() => { this.selectedPresetId = ''; this.savePreset(); })
+                  if (this.selectedPresetId) { Button('删除预设').enabled(!this.busy).onClick(() => this.deletePreset()) }
                 }.width('100%')
               }
-              if (['pdf-split','pdf-extract','pdf-images'].includes(this.toolId)) { TextInput({text:this.pages,placeholder:'页码，例如 1-3,5（留空选择全部）'}).fontSize(13).backgroundColor($r('app.color.soft_surface')).onChange((value:string) => { this.pages = value; }) }
-              if (this.toolId.startsWith('pdf-')) { TextInput({text:this.password,placeholder:'PDF 密码（未加密可留空）'}).type(InputType.Password).fontSize(13).backgroundColor($r('app.color.soft_surface')).onChange((value:string) => { this.password = value; this.cleanThumbnails(); }) }
+              if (['pdf-split','pdf-extract','pdf-images'].includes(this.toolId)) { TextInput({text:this.pages,placeholder:'页码，例如 1-3,5（留空选择全部）'}).fontSize(13).backgroundColor($r('app.color.soft_surface')).enabled(!this.busy).onChange((value:string) => { this.pages = value; }) }
+              if (this.toolId.startsWith('pdf-')) {
+                TextInput({text:this.password,placeholder:'PDF 密码（未加密可留空）'}).type(InputType.Password).fontSize(13).backgroundColor($r('app.color.soft_surface')).enabled(!this.busy).onChange((value:string) => {
+                  this.password = value;
+                  this.cleanThumbnails();
+                  if (this.previewRequests.length > 0) {
+                    this.previewRequests = this.previewRequests.map((req: FilePreviewRequest): FilePreviewRequest => {
+                      const updated = new FilePreviewRequest();
+                      updated.id = ++this.previewSequence; updated.path = req.path; updated.password = value;
+                      return updated;
+                    });
+                  }
+                })
+              }
               if (this.toolId === 'pdf-merge') { Text('保留文字和矢量结构。含链接或批注的 PDF 会停止合并，以避免系统接口造成批注丢失。文件按上方顺序合并；合并输出默认未加密。').fontSize(12).fontColor($r('app.color.text_secondary')).lineHeight(20) }
               if (this.toolId === 'pdf-split') { Text('选中页面将各自保存为独立 PDF。').fontSize(12).fontColor($r('app.color.text_secondary')).width('100%') }
-              if (this.toolId === 'text-convert') { Select([{value:'导出 Markdown (.md)'},{value:'导出纯文本 (.txt)'}]).selected(this.format).value(this.format===0?'导出 Markdown (.md)':'导出纯文本 (.txt)').onSelect((index:number) => { this.format=index; }).width('100%') }
+              if (this.toolId === 'text-convert') { Select([{value:'导出 Markdown (.md)'},{value:'导出纯文本 (.txt)'}]).selected(this.format).value(this.format===0?'导出 Markdown (.md)':'导出纯文本 (.txt)').enabled(!this.busy).onSelect((index:number) => { this.format=index; }).width('100%') }
             }.padding(18).backgroundColor($r('app.color.surface')).borderRadius(20).width('100%')
             Button(this.busy ? '正在处理…' : '开始' + (this.isText() ? '转换' : '处理')).width('100%').height(52).fontWeight(FontWeight.Bold).backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy).onClick(() => this.run())
             if (this.busy) {
@@ -751,16 +892,19 @@ export struct FileToolsPage {
           if (this.output) {
             this.sectionLabel('结果预览', '内容可选中复制，保存后可从工作区继续处理。')
             if (this.toolId === 'image-ocr') {
-              Image(this.selected[0]?.path || '').width('100%').height(220).objectFit(ImageFit.Contain)
-              TextArea({ text: this.output }).height(220).onChange((text: string) => { this.output = text; })
+              Image(this.selected[0]?.path ? fileUri.getUriFromPath(this.selected[0].path) : '').width('100%').height(220).objectFit(ImageFit.Contain)
+              TextArea({ text: this.output }).height(220).enabled(!this.busy).onChange((text: string) => { this.output = text; })
+              if (this.hasOcrCallback()) {
+                Button('插回知萤《' + this.ocrCallbackLabel() + '》').id('ocr-insert-lexinote').width('100%').height(46).fontSize(14).fontWeight(FontWeight.Bold).backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy).onClick(() => this.insertOcrToLexiNote())
+              }
               Row({ space: 8 }) {
-                Button('复制识别文字').id('ocr-copy').layoutWeight(1).height(42).fontSize(13).backgroundColor($r('app.color.brand_soft')).fontColor($r('app.color.brand')).onClick(() => this.copyOcr())
-                Button('沉淀到知萤笔记').id('ocr-share-lexinote').layoutWeight(1).height(42).fontSize(13).backgroundColor($r('app.color.brand_soft')).fontColor($r('app.color.brand')).onClick(() => this.shareOcrToLexiNote())
+                Button('复制识别文字').id('ocr-copy').layoutWeight(1).height(42).fontSize(13).backgroundColor($r('app.color.brand_soft')).fontColor($r('app.color.brand')).enabled(!this.busy).onClick(() => this.copyOcr())
+                Button('沉淀到知萤笔记').id('ocr-share-lexinote').layoutWeight(1).height(42).fontSize(13).backgroundColor($r('app.color.brand_soft')).fontColor($r('app.color.brand')).enabled(!this.busy).onClick(() => this.shareOcrToLexiNote())
               }.width('100%')
               if (/[A-Za-z]{3,}/.test(this.output)) {
                 Row({ space: 8 }) {
-                  Button('送入词萤伴读').id('ocr-send-lexiglow-article').layoutWeight(1).height(40).fontSize(12).backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).onClick(() => this.sendOcrToLexiGlow(true))
-                  Button('词萤提取生词').id('ocr-send-lexiglow-words').layoutWeight(1).height(40).fontSize(12).backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).onClick(() => this.sendOcrToLexiGlow(false))
+                  Button('送入词萤伴读').id('ocr-send-lexiglow-article').layoutWeight(1).height(40).fontSize(12).backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).enabled(!this.busy).onClick(() => this.sendOcrToLexiGlow(true))
+                  Button('词萤提取生词').id('ocr-send-lexiglow-words').layoutWeight(1).height(40).fontSize(12).backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).enabled(!this.busy).onClick(() => this.sendOcrToLexiGlow(false))
                 }.width('100%')
               }
             }
@@ -768,7 +912,7 @@ export struct FileToolsPage {
             Text(this.output.slice(0,16000)).fontSize(12).fontFamily('monospace').fontColor($r('app.color.text_primary')).copyOption(CopyOptions.InApp).padding(16).width('100%').backgroundColor($r('app.color.surface')).borderRadius(16)
             }
             if (this.toolId !== 'image-ocr' && this.output.length > 16000) { Text('仅展示前 16,000 字符，导出包含完整结果。').fontSize(11).fontColor($r('app.color.text_secondary')) }
-            Button('保存结果').width('100%').height(48).backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).onClick(() => this.saveText())
+            Button('保存结果').width('100%').height(48).backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy).onClick(() => this.saveText())
           }
           ForEach(this.outputs, (file: WorkspaceFile) => { this.resultRow(file, false) }, (file: WorkspaceFile) => JSON.stringify(file))
           ForEach(this.previewRequests, (request: FilePreviewRequest) => {
@@ -802,6 +946,9 @@ export struct FileToolsPage {
       const param = context.pathInfo.param as FileToolRouteParam;
       if (param) {
         this.initializeRoute(param);
+      } else {
+        this.refresh();
+        this.sessionReady = true;
       }
     })
     .onHidden(() => { this.persistSession().catch(() => {}); })

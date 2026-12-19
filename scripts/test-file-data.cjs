@@ -41,6 +41,13 @@ test('malformed CSV is rejected', () => {
 test('nested/non-object/empty JSON is rejected', () => {
   for (const input of ['[{"a":{"nested":1}}]', '[1,2]', '[]']) { assert.throws(() => DataEngine.fromJSON(input)); }
 });
+test('JSON import enforces >100 unique keys limit and own-property isolation', () => {
+  const wide = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, i]));
+  assert.throws(() => DataEngine.fromJSON(JSON.stringify([wide])), /100/);
+  const table = DataEngine.fromJSON('[{"toString":"keep","__proto__":"x","constructor":"c"},{"a":1}]');
+  assert.deepEqual(plain(table.headers), ['toString', '__proto__', 'constructor', 'a']);
+  assert.deepEqual(plain(table.rows), [['keep', 'x', 'c', ''], ['', '', '', '1']]);
+});
 test('row and column limits cover unterminated final records', () => {
   assert.throws(() => DataEngine.parseCSV(Array.from({ length: 101 }, (_, i) => 'h' + i).join(',')));
   assert.throws(() => DataEngine.parseCSV('header\n' + Array.from({ length: 20001 }, () => 'value').join('\n')));
@@ -82,7 +89,13 @@ console.log(`${passed} data tests passed.`);
   const documents = new Map();
   const storage = { getValue: async (key, fallback = '') => documents.get(key) || fallback,
     setValue: async (key, value) => { documents.set(key, value); } };
-  const adapter = { accessSync: fs.existsSync, lstatSync: fs.lstatSync, statSync: fs.statSync,
+  const adapter = { OpenMode: { READ_ONLY: fs.constants.O_RDONLY },
+    accessSync: fs.existsSync, lstatSync: fs.lstatSync, statSync: fs.statSync,
+    mkdirSync: (p, r) => fs.mkdirSync(p, { recursive: !!r }),
+    open: async (file, flags) => ({ fd: fs.openSync(file.replace(/^file:\/\//, ''), flags) }),
+    stat: async file => typeof file === 'number' ? fs.fstatSync(file) : fs.statSync(file),
+    copyFile: async (src, dest) => fs.writeFileSync(dest, fs.readFileSync(src)),
+    close: async file => fs.closeSync(file.fd),
     unlink: fs.promises.unlink };
   const fileSource = path.join(__dirname, '../entry/src/main/ets/core/FileService.ets');
   const fileCode = ts.transpileModule(fs.readFileSync(fileSource, 'utf8'), {
@@ -134,6 +147,18 @@ console.log(`${passed} data tests passed.`);
     await check('restored invalid workspace paths are filtered', async () => {
       documents.set('workspace', JSON.stringify([{ id: 'outside', name: 'outside', path: path.join(root, 'outside') }, null]));
       assert.equal((await Files.list(context)).length, 0);
+    });
+    await check('cleanName preserves extensions within UTF-8 bounds, mime avoids bare names, and % URIs import cleanly', async () => {
+      const longCjk = Files.cleanName('中文文档'.repeat(30) + '.pdf');
+      assert.ok(Buffer.byteLength(longCjk, 'utf8') <= 180);
+      assert.ok(longCjk.endsWith('.pdf'));
+      assert.equal(Files.mime('pdf'), 'text/plain');
+      const percentFile = path.join(root, '100%report.txt');
+      fs.writeFileSync(percentFile, 'percent ok');
+      const imported = await Files.importUris(context, ['file://' + percentFile]);
+      assert.equal(imported.length, 1);
+      assert.equal(imported[0].name, '100%report.txt');
+      assert.equal(fs.readFileSync(imported[0].path, 'utf8'), 'percent ok');
     });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
   console.log(`${passed} total data and catalog tests passed.`);

@@ -29,19 +29,47 @@ export function savePDF(document: pdfService.PdfDocument, path: string, expected
   try { if (verification.getPageCount() !== expected) { throw new Error('输出 PDF 页数校验失败'); } } finally { verification.releaseDocument(); }
 }
 
+function exifRotation(orientation: string): number {
+  const text = orientation.trim().toLowerCase();
+  if (!text) { return 0; }
+  if (text === '3' || text === 'bottom-right' || text.includes('180')) { return 180; }
+  if (text === '8' || text === 'left-bottom' || text.includes('270')) { return 270; }
+  if (text === '6' || text === 'right-top' || text.includes('90')) { return 90; }
+  return 0;
+}
+
 export async function encodeImage(input: string, output: string, format: string, quality: number, width: number): Promise<void> {
   const source = image.createImageSource(input);
-  const packer = image.createImagePacker();
+  if (!source) { throw new Error('无法读取图片，请确认文件完整且格式受支持'); }
+  let packer: image.ImagePacker | undefined = undefined;
   try {
     const info = await source.getImageInfo();
+    if (info.size.width <= 0 || info.size.height <= 0) { throw new Error('图片尺寸无效'); }
     if (info.size.width * info.size.height > 40000000) { throw new Error('图片超过 4,000 万像素，请先缩小再导入'); }
-    const ratio = width > 0 ? Math.min(1, width / info.size.width) : 1;
-    const pixel = await source.createPixelMap({ desiredSize: { width: Math.max(1, Math.round(info.size.width * ratio)), height: Math.max(1, Math.round(info.size.height * ratio)) } });
+    let orientation = '';
+    try { orientation = await source.getImageProperty(image.PropertyKey.ORIENTATION); } catch (_) {}
+    const angle = exifRotation(orientation);
+    const visualWidth = angle === 90 || angle === 270 ? info.size.height : info.size.width;
+    const ratio = width > 0 ? Math.min(1, width / visualWidth) : 1;
+    let outWidth = Math.max(1, Math.round(info.size.width * ratio));
+    let outHeight = Math.max(1, Math.round(info.size.height * ratio));
+    const pixel = await source.createPixelMap({ desiredSize: { width: outWidth, height: outHeight } });
     try {
-      const bytes = await packer.packToData(pixel, { format: format, quality: quality });
+      if (angle > 0) {
+        try {
+          await pixel.rotate(angle);
+          if (angle === 90 || angle === 270) { const swap = outWidth; outWidth = outHeight; outHeight = swap; }
+        } catch (_) {}
+      }
+      packer = image.createImagePacker();
+      const bufferSize = Math.max(25 * 1024 * 1024, Math.min(128 * 1024 * 1024, outWidth * outHeight * 4 + 1024 * 1024));
+      const bytes = await packer.packToData(pixel, { format: format, quality: quality, bufferSize: bufferSize });
       const file = fs.openSync(output, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try { fs.writeSync(file.fd, bytes); } finally { fs.closeSync(file); }
-    } finally { await pixel.release(); }
-  } finally { await source.release(); await packer.release(); }
+    } finally { try { await pixel.release(); } catch (_) {} }
+  } finally {
+    try { await source.release(); } catch (_) {}
+    if (packer) { try { await packer.release(); } catch (_) {} }
+  }
 }
 

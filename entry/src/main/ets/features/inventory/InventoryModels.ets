@@ -47,9 +47,10 @@ export function validInventoryItem(item: InventoryItem): boolean {
 }
 
 export function localDate(value: Date): string {
+  const year = `${value.getFullYear()}`.padStart(4, '0');
   const month = `${value.getMonth() + 1}`.padStart(2, '0');
   const day = `${value.getDate()}`.padStart(2, '0');
-  return `${value.getFullYear()}-${month}-${day}`;
+  return `${year}-${month}-${day}`;
 }
 
 export function isValidDate(value: string): boolean {

@@ -17,6 +17,7 @@ __pycache__/
 *.py[cod]
 
 # Local signing material and distribution packages
+/.sign/
 *.p12
 *.p7b
 *.cer

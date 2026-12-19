@@ -26,7 +26,7 @@ export struct LumiNavigation {
           .fontColor(this.active === index ? $r('app.color.brand') : $r('app.color.text_secondary'))
       }.padding({ left: 20, right: 20 })
     }.height(44).borderRadius(16)
-      .backgroundColor(this.active === index ? $r('app.color.brand_soft') : Color.Transparent)
+      .backgroundColor(this.active === index ? (this.immersiveSupported ? Color.Transparent : $r('app.color.brand_soft')) : Color.Transparent)
       .systemMaterial(this.immersiveSupported && this.active === index ? this.navMaterial : undefined)
       .accessibilityText(title).accessibilityDescription(this.active === index ? '已选中' : `前往${title}`)
       .onClick(() => { this.onSelect(index); })
@@ -42,6 +42,6 @@ export struct LumiNavigation {
       this.navigationItem(1, '工具', 'tools')
       this.navigationItem(2, '记录', 'history')
       this.navigationItem(3, '我的', 'profile')
-    }.height(60).width('auto')
+    }.height(48).width('auto')
   }
 }

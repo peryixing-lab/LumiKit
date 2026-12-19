@@ -25,7 +25,7 @@ const io = {
 };
 const native = {
   '@kit.AbilityKit':{},'@kit.ShareKit':{},'@kit.ArkData':{},'@kit.CoreFileKit':{fileIo:io},
-  '@kit.ArkTS':{util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}}
+  '@kit.ArkTS':{taskpool:{execute(fn,...args){return Promise.resolve(fn(...args));}},util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}}
 };
 const cache = new Map([[path.join(root,'core/StorageService.ets'),{StorageService:storage}]]);
 function load(relative){
@@ -39,6 +39,7 @@ function load(relative){
   return exports;
 }
 const models=load('features/materials/MaterialPackModels.ets');
+const autofix=load('features/materials/MaterialAutoFix.ets');
 const store=load('features/materials/MaterialPackStore.ets').LumiMaterialPackStore;
 const files=load('core/FileService.ets').FileService;
 const portable=load('core/PortableBackup.ets');
@@ -47,7 +48,8 @@ const plain=value=>JSON.parse(JSON.stringify(value));
 const item=(id,name='申请表',extra={})=>({...new models.LumiMaterialItem(),id,name,...extra});
 const pack=(id,items=[])=>({...new models.LumiMaterialPack(),id,name:'报名材料',items,createdAt:1,updatedAt:1});
 let passed=0;
-async function test(name,run){await run();passed++;console.log('PASS',name);}
+const withTimeout = require('./tests/with-timeout.cjs');
+async function test(name, run) { await withTimeout(name, run); passed++; console.log('PASS', name); }
 const ctx={filesDir:path.join(scratch,'source')};fs.mkdirSync(ctx.filesDir);
 async function make(name,content){const file=files.outputPath(ctx,name);fs.writeFileSync(file,content);return files.register(ctx,file,name);}
 (async()=>{
@@ -135,6 +137,27 @@ async function make(name,content){const file=files.outputPath(ctx,name);fs.write
   await test('missing material file prevents creating an apparently complete backup',async()=>{
     await store.putPack(pack('missing',[item('missing','缺失材料',{path:'/missing/document.pdf'})]));
     await assert.rejects(portable.PortableBackup.create({filesDir:path.join(scratch,'destination')},()=>{}),/材料包.*缺失/);
+  });
+  await test('extensionless filenames do not falsely match required format extensions',()=>{
+    assert.equal(models.materialFormatMatches('pdf','pdf'),false);
+    assert.equal(models.materialFormatMatches('jpeg','.jpg'),false);
+    assert.equal(models.materialFormatMatches('pdf','报告.PDF'),true);
+  });
+  await test('planMaterialAutoFix handles format conversions, size caps, and unsupported transitions',()=>{
+    const toJpeg=autofix.planMaterialAutoFix(item('a','照片',{format:'jpeg',maxMB:'0.5',path:'/bound/a.png'}),'a.png','image/png',2*1024*1024);
+    assert.equal(toJpeg.supported,true);assert.equal(toJpeg.toolId,'image-convert');assert.equal(toJpeg.targetFormat,'image/jpeg');assert.equal(toJpeg.targetBytes,524288);
+    const overImg=autofix.planMaterialAutoFix(item('b','照片',{format:'jpeg',maxMB:'1',path:'/bound/b.jpg'}),'b.jpg','image/jpeg',3*1024*1024);
+    assert.equal(overImg.supported,true);assert.equal(overImg.toolId,'image-compress');assert.equal(overImg.targetBytes,1048576);
+    const overPng=autofix.planMaterialAutoFix(item('c','截图',{format:'png',maxMB:'1',path:'/bound/c.png'}),'c.png','image/png',2*1024*1024);
+    assert.equal(overPng.supported,true);assert.equal(overPng.toolId,'image-convert');assert.equal(overPng.targetFormat,'image/png');
+    const imgToPdf=autofix.planMaterialAutoFix(item('d','回执',{format:'pdf',maxMB:'2',path:'/bound/d.jpg'}),'d.jpg','image/jpeg',3*1024*1024);
+    assert.equal(imgToPdf.supported,true);assert.equal(imgToPdf.toolId,'images-pdf');assert.equal(imgToPdf.targetBytes,2*1024*1024);
+    const overPdf=autofix.planMaterialAutoFix(item('e','合同',{format:'pdf',maxMB:'2',path:'/bound/e.pdf'}),'e.pdf','application/pdf',5*1024*1024);
+    assert.equal(overPdf.supported,true);assert.equal(overPdf.toolId,'pdf-compress');
+    const readyItem=autofix.planMaterialAutoFix(item('f','合同',{format:'pdf',maxMB:'2',path:'/bound/f.pdf'}),'f.pdf','application/pdf',1024*1024);
+    assert.equal(readyItem.supported,false);
+    const pdfToImg=autofix.planMaterialAutoFix(item('g','附图',{format:'jpeg',maxMB:'2',path:'/bound/g.pdf'}),'g.pdf','application/pdf',1024*1024);
+    assert.equal(pdfToImg.supported,false);assert.match(pdfToImg.reason,/PDF 转图片/);
   });
   console.log(`${passed} material pack tests passed. Device UI and native delivery require separate validation.`);
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>fs.rmSync(scratch,{recursive:true,force:true}));

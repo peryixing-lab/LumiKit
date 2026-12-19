@@ -100,14 +100,22 @@ export function buildJsonSchema(form: LocalForm): JsonFormSchema {
     if (field.type === 'number' || field.type === 'rating') {
       property.type = field.type === 'rating' ? 'integer' : 'number';
       if (field.type === 'rating') { property.minimum = 1; property.maximum = 5; }
-      if (field.defaultValue) { property.default = Number(field.defaultValue); }
+      if (field.defaultValue.trim().length > 0 && Number.isFinite(Number(field.defaultValue))) {
+        property.default = Number(field.defaultValue);
+      }
     } else if (field.type === 'checkbox' || field.type === 'attachment') {
       property.type = 'array';
       property.items = new JsonFieldSchema();
       if (field.type === 'checkbox') {
         property.items.enum = field.options;
         property.uniqueItems = true;
-        if (field.defaultValue) { property.default = field.defaultValue.split('|').filter((value: string) => field.options.includes(value)); }
+        if (field.defaultValue) {
+          const chosen: string[] = [];
+          field.defaultValue.split('|').forEach((value: string) => {
+            if (field.options.includes(value) && !chosen.includes(value)) { chosen.push(value); }
+          });
+          property.default = chosen;
+        }
       }
       if (field.required) { property.minItems = 1; }
     } else {

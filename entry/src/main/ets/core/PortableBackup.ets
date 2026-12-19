@@ -1,12 +1,13 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { util } from '@kit.ArkTS';
+import { taskpool, util } from '@kit.ArkTS';
 import { FileService, WorkspaceFile } from './FileService';
 import { LumiBackup, BackupDocument, StorageService } from './StorageService';
 import { InventoryItem, LocalAttachment } from '../features/inventory/InventoryModels';
 import { FormResponse, FieldAnswer } from '../features/forms/FormModels';
 import { LumiFormDraft } from '../features/forms/FormDrafts';
 import { LumiCollection, validCollection } from '../features/workbench/WorkbenchModels';
+import { WorkbenchStore } from '../features/workbench/WorkbenchStore';
 import { validateBackupDocument } from './BackupValidation';
 import { LumiMaterialPack, LumiMaterialItem } from '../features/materials/MaterialPackModels';
 
@@ -25,29 +26,66 @@ export class LumiPortableManifest {
   metadataCrc: number = 0;
   files: LumiBackupEntry[] = [];
 }
-export function lumiCrc(bytes: Uint8Array, previous: number = 0): number {
+
+/** Manifest parsing is CPU-heavy at the 8 MB cap, so keep it off the UI thread. */
+@Concurrent
+function parseManifestText(text: string): LumiPortableManifest {
+  return JSON.parse(text) as LumiPortableManifest;
+}
+
+@Concurrent
+function parseBackupMetadata(text: string): LumiBackup {
+  return JSON.parse(text) as LumiBackup;
+}
+
+const LUMI_CRC_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let index = 0; index < 256; index++) {
     let part = index;
     for (let bit = 0; bit < 8; bit++) { part = (part >>> 1) ^ ((part & 1) ? 0xedb88320 : 0); }
     table[index] = part >>> 0;
   }
+  return table;
+})();
+
+export function lumiCrc(bytes: Uint8Array, previous: number = 0): number {
   let crc = previous ^ 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) { crc = (crc >>> 8) ^ table[(crc ^ bytes[i]) & 255]; }
+  for (let i = 0; i < bytes.length; i++) { crc = (crc >>> 8) ^ LUMI_CRC_TABLE[(crc ^ bytes[i]) & 255]; }
   return (crc ^ 0xffffffff) >>> 0;
 }
+
+function utf8Bytes(text: string): Uint8Array {
+  if (!text) { return new Uint8Array(0); }
+  return new util.TextEncoder().encodeInto(text) || new Uint8Array(0);
+}
+
 export function validatePortableManifest(manifest: LumiPortableManifest, payloadSize: number): void {
   if (!manifest || manifest.format !== 'LumiKit.complete' || manifest.version !== 2 ||
-    typeof manifest.metadata !== 'string' || !Array.isArray(manifest.files) || manifest.files.length > 10000) {
+    typeof manifest.metadata !== 'string' || !manifest.metadata || !Array.isArray(manifest.files) || manifest.files.length > 10000) {
     throw new Error('这不是支持的完整备份');
   }
-  if (lumiCrc(new util.TextEncoder().encodeInto(manifest.metadata)) !== manifest.metadataCrc) { throw new Error('备份资料校验失败'); }
-  const metadata = JSON.parse(manifest.metadata) as LumiBackup;
+  const encodedMetadata = utf8Bytes(manifest.metadata);
+  if (encodedMetadata.length > 4 * 1024 * 1024 || lumiCrc(encodedMetadata) !== manifest.metadataCrc) {
+    throw new Error('备份资料校验失败');
+  }
+  let metadata: LumiBackup;
+  try {
+    metadata = JSON.parse(manifest.metadata) as LumiBackup;
+  } catch (_) {
+    throw new Error('备份资料无效');
+  }
   if (!metadata || metadata.format !== 'LumiKit.metadata' || metadata.version !== 1 ||
-    !Array.isArray(metadata.documents) || !Array.isArray(metadata.history)) { throw new Error('备份资料无效'); }
+    !Array.isArray(metadata.documents) || metadata.documents.length > 10000 ||
+    !Array.isArray(metadata.history) || metadata.history.length > 10000) {
+    throw new Error('备份资料无效');
+  }
+  const seenKeys = new Set<string>();
   for (const document of metadata.documents) {
     if (!document || typeof document.key !== 'string' || typeof document.value !== 'string' ||
-      !validateBackupDocument(document.key, document.value)) { throw new Error('备份资料校验失败'); }
+      document.key.length > 200 || seenKeys.has(document.key) || !validateBackupDocument(document.key, document.value)) {
+      throw new Error('备份资料校验失败');
+    }
+    seenKeys.add(document.key);
   }
   const sources = new Set<string>();
   let total = 0;
@@ -76,6 +114,65 @@ export function validatePortableManifest(manifest: LumiPortableManifest, payload
       for (const pack of JSON.parse(document.value) as LumiMaterialPack[]) {
         if (pack.items.some((item: LumiMaterialItem): boolean => !!item.path && !sources.has(item.path))) { throw new Error('材料包包含未打包的文件，请重新关联后备份'); }
       }
+    } else if (document.key === 'inventory.items') {
+      for (const item of JSON.parse(document.value) as InventoryItem[]) {
+        if (item.attachments.some((att: LocalAttachment): boolean => !!att.path && !sources.has(att.path))) { throw new Error('物品包含未打包的附件，请重新关联后备份'); }
+      }
+    } else if (document.key === 'forms.responses') {
+      for (const response of JSON.parse(document.value) as FormResponse[]) {
+        for (const answer of response.answers) {
+          if (answer.attachments.some((att: LocalAttachment): boolean => !!att.path && !sources.has(att.path))) { throw new Error('表单回答包含未打包的附件，请重新关联后备份'); }
+        }
+      }
+    } else if (document.key === 'forms.autodraft') {
+      const draft = JSON.parse(document.value) as LumiFormDraft;
+      if (draft) {
+        for (const answer of draft.answers) {
+          if (answer.attachments.some((att: LocalAttachment): boolean => !!att.path && !sources.has(att.path))) { throw new Error('表单草稿包含未打包的附件，请重新关联后备份'); }
+        }
+      }
+    }
+  }
+}
+
+function remapDocuments(backup: LumiBackup, pathMap: Map<string, string>): void {
+  for (const document of backup.documents) {
+    if (document.key === 'inventory.items') {
+      const items = JSON.parse(document.value) as InventoryItem[];
+      for (const item of items) {
+        for (const att of item.attachments) {
+          if (att.path) { att.path = pathMap.get(att.path) || att.path; }
+        }
+      }
+      document.value = JSON.stringify(items);
+    } else if (document.key === 'forms.responses') {
+      const responses = JSON.parse(document.value) as FormResponse[];
+      for (const response of responses) {
+        for (const answer of response.answers) {
+          for (const att of answer.attachments) {
+            if (att.path) { att.path = pathMap.get(att.path) || att.path; }
+          }
+        }
+      }
+      document.value = JSON.stringify(responses);
+    } else if (document.key === 'forms.autodraft') {
+      const draft = JSON.parse(document.value) as LumiFormDraft;
+      if (draft) {
+        for (const answer of draft.answers) {
+          for (const att of answer.attachments) {
+            if (att.path) { att.path = pathMap.get(att.path) || att.path; }
+          }
+        }
+        document.value = JSON.stringify(draft);
+      }
+    } else if (document.key === 'material.packs') {
+      const packs = JSON.parse(document.value) as LumiMaterialPack[];
+      for (const pack of packs) {
+        for (const item of pack.items) {
+          if (item.path) { item.path = pathMap.get(item.path) || item.path; }
+        }
+      }
+      document.value = JSON.stringify(packs);
     }
   }
 }
@@ -93,6 +190,17 @@ export class PortableBackup {
       result.set(new Uint8Array(buffer, 0, count), position); position += count;
     }
     return result.buffer;
+  }
+  private static async skipExactly(fd: number, length: number): Promise<void> {
+    let remaining = length;
+    const scratch = new ArrayBuffer(Math.min(256 * 1024, Math.max(1, remaining)));
+    while (remaining > 0) {
+      const chunkSize = Math.min(scratch.byteLength, remaining);
+      const buffer = chunkSize === scratch.byteLength ? scratch : new ArrayBuffer(chunkSize);
+      const count = await fs.read(fd, buffer);
+      if (count <= 0) { throw new Error('备份不完整，请重新选择'); }
+      remaining -= count;
+    }
   }
   private static async writeAll(fd: number, data: ArrayBuffer): Promise<void> {
     let position = 0;
@@ -115,7 +223,7 @@ export class PortableBackup {
   static async create(ctx: common.UIAbilityContext, progress: (message: string) => void): Promise<WorkspaceFile> {
     const manifest = new LumiPortableManifest();
     manifest.metadata = await StorageService.exportBackup();
-    manifest.metadataCrc = lumiCrc(new util.TextEncoder().encodeInto(manifest.metadata));
+    manifest.metadataCrc = lumiCrc(utf8Bytes(manifest.metadata));
     const files = (await FileService.list(ctx, true)).filter((entry: WorkspaceFile) => !entry.name.toLowerCase().endsWith('.lumibak'));
     const metadata = JSON.parse(manifest.metadata) as LumiBackup;
     const attachments: LocalAttachment[] = [];
@@ -140,18 +248,19 @@ export class PortableBackup {
       entry.details = files[i];
       entry.crc = await PortableBackup.checksum(files[i].path); manifest.files.push(entry);
     }
-    const encoded = new util.TextEncoder().encodeInto(JSON.stringify(manifest));
+    const encoded = utf8Bytes(JSON.stringify(manifest));
     if (encoded.length > 8 * 1024 * 1024) { throw new Error('备份清单过大'); }
     const header = new Uint8Array(13);
-    header.set(new util.TextEncoder().encodeInto(PortableBackup.MAGIC));
+    header.set(utf8Bytes(PortableBackup.MAGIC));
     new DataView(header.buffer).setUint32(9, encoded.length, true);
     const name = '集萤_完整备份_' + Date.now().toString() + '.lumibak';
     const path = FileService.outputPath(ctx, name);
     const target = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    let closed = false;
     let complete = false;
     try {
-      await PortableBackup.writeAll(target.fd, header.buffer as ArrayBuffer);
-      await PortableBackup.writeAll(target.fd, encoded.buffer as ArrayBuffer);
+      await PortableBackup.writeAll(target.fd, header.buffer.slice(header.byteOffset, header.byteOffset + header.byteLength) as ArrayBuffer);
+      await PortableBackup.writeAll(target.fd, encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer);
       for (let i = 0; i < files.length; i++) {
         progress('备份文件 ' + (i + 1).toString() + '/' + files.length.toString());
         const source = await fs.open(files[i].path, fs.OpenMode.READ_ONLY);
@@ -166,12 +275,18 @@ export class PortableBackup {
         } finally { await fs.close(source); }
         if (copied !== files[i].size || crc !== manifest.files[i].crc) { throw new Error('备份期间文件发生变化，请重试'); }
       }
+      await fs.close(target);
+      closed = true;
+      const registered = await FileService.register(ctx, path, name);
       complete = true;
-    } finally { await fs.close(target); if (!complete && fs.accessSync(path)) { await fs.unlink(path); } }
-    return FileService.register(ctx, path, name);
+      return registered;
+    } finally {
+      if (!closed) { try { await fs.close(target); } catch (_) {} }
+      if (!complete && fs.accessSync(path)) { try { await fs.unlink(path); } catch (_) {} }
+    }
   }
   static async inspect(ctx: common.UIAbilityContext, path: string): Promise<LumiPortableManifest> {
-    FileService.assertOwned(ctx, path);
+    FileService.assertOwnedOrTempBackup(ctx, path);
     const source = await fs.open(path, fs.OpenMode.READ_ONLY);
     try {
       const header = await PortableBackup.readExactly(source.fd, 13);
@@ -179,7 +294,13 @@ export class PortableBackup {
       const length = new DataView(header).getUint32(9, true);
       if (length < 2 || length > 8 * 1024 * 1024) { throw new Error('备份清单长度无效'); }
       const bytes = await PortableBackup.readExactly(source.fd, length);
-      const manifest = JSON.parse(new util.TextDecoder().decodeToString(new Uint8Array(bytes))) as LumiPortableManifest;
+      const text = new util.TextDecoder().decodeToString(new Uint8Array(bytes));
+      let manifest: LumiPortableManifest;
+      try {
+        manifest = await taskpool.execute(parseManifestText, text) as LumiPortableManifest;
+      } catch (_) {
+        throw new Error('备份清单解析失败');
+      }
       validatePortableManifest(manifest, fs.statSync(path).size - 13 - length);
       return manifest;
     } finally { await fs.close(source); }
@@ -191,8 +312,11 @@ export class PortableBackup {
     let committed = false;
     try {
       const header = await PortableBackup.readExactly(source.fd, 13);
-      await PortableBackup.readExactly(source.fd, new DataView(header).getUint32(9, true));
-      let metadata = manifest.metadata;
+      if (new util.TextDecoder().decodeToString(new Uint8Array(header, 0, 9)) !== PortableBackup.MAGIC) { throw new Error('备份格式不支持'); }
+      const length = new DataView(header).getUint32(9, true);
+      if (length < 2 || length > 8 * 1024 * 1024) { throw new Error('备份清单长度无效'); }
+      await PortableBackup.skipExactly(source.fd, length);
+      const pathMap = new Map<string, string>();
       const restored: WorkspaceFile[] = [];
       for (let i = 0; i < manifest.files.length; i++) {
         const entry = manifest.files[i];
@@ -207,40 +331,46 @@ export class PortableBackup {
           }
         } finally { await fs.close(target); }
         if (crc !== entry.crc) { throw new Error('文件校验失败：' + entry.name + '。原有资料未被替换'); }
-        // Replace complete JSON string tokens only, so escaped paths and prefix collisions remain safe.
-        const backup = JSON.parse(metadata) as LumiBackup;
-        for (const document of backup.documents) { document.value = document.value.split(JSON.stringify(entry.source)).join(JSON.stringify(output)); }
-        for (const record of backup.history) { if (record.outputPath === entry.source) { record.outputPath = output; } }
-        metadata = JSON.stringify(backup);
-        restored.push({ id: output.substring(output.lastIndexOf('/') + 1), name: entry.name, path: output, size: entry.size,
+        pathMap.set(entry.source, output);
+        restored.push({ id: output.substring(output.lastIndexOf('/') + 1), name: FileService.cleanName(entry.name), path: output, size: entry.size,
           mime: FileService.mime(entry.name), createdAt: manifest.createdAt,
           trashedAt: entry.details?.trashedAt || 0, collectionId: entry.details?.collectionId || '',
           tags: entry.details?.tags || [], role: entry.details?.role || '', pageCount: entry.details?.pageCount || 0,
           sourcePaths: entry.details?.sourcePaths || [] });
       }
       for (const restoredFile of restored) {
-        restoredFile.sourcePaths = (restoredFile.sourcePaths || []).map((sourcePath: string) => {
-          const index = manifest.files.findIndex((entry: LumiBackupEntry) => entry.source === sourcePath);
-          return index >= 0 ? restored[index].path : '';
+        restoredFile.sourcePaths = (restoredFile.sourcePaths || []).map((sourcePath: string): string => {
+          return pathMap.get(sourcePath) || '';
         }).filter((sourcePath: string) => !!sourcePath);
       }
-      const finalBackup = JSON.parse(metadata) as LumiBackup;
-      // Existing workspace files remain after restore, so preserve their collection labels too.
-      const collectionDocument = finalBackup.documents.find((document: BackupDocument) => document.key === 'workspace.collections');
-      if (collectionDocument) {
-        const incoming = JSON.parse(collectionDocument.value) as LumiCollection[];
-        const existing = JSON.parse(await StorageService.getValue('workspace.collections', '[]')) as LumiCollection[];
-        if (!Array.isArray(existing) || !existing.every(validCollection)) { throw new Error('当前资料集合无法读取，未覆盖已有资料'); }
-        collectionDocument.value = JSON.stringify(incoming.concat(existing.filter((entry: LumiCollection) => !incoming.some((item: LumiCollection) => item.id === entry.id))));
+      const finalBackup = await taskpool.execute(parseBackupMetadata, manifest.metadata) as LumiBackup;
+      remapDocuments(finalBackup, pathMap);
+      for (const record of finalBackup.history) {
+        record.outputPath = record.outputPath ? (pathMap.get(record.outputPath) || '') : '';
       }
-      for (const record of finalBackup.history) { if (record.outputPath && !restored.some((file: WorkspaceFile) => file.path === record.outputPath)) { record.outputPath = ''; } }
-      metadata = JSON.stringify(finalBackup);
-      const catalog = restored.concat(await FileService.list(ctx, true));
-      await StorageService.restoreBackup(metadata, [{ key: 'workspace', value: JSON.stringify(catalog) }]);
+      await FileService.withCatalogLock(ctx, async (existingWorkspace: WorkspaceFile[]) => {
+        await WorkbenchStore.withLock(async () => {
+          // Existing workspace files remain after restore, so preserve their collection labels too.
+          const collectionDocument = finalBackup.documents.find((document: BackupDocument) => document.key === 'workspace.collections');
+          if (collectionDocument) {
+            const incoming = JSON.parse(collectionDocument.value) as LumiCollection[];
+            const existing = JSON.parse(await StorageService.getValue('workspace.collections', '[]')) as LumiCollection[];
+            if (!Array.isArray(existing) || !existing.every(validCollection)) { throw new Error('当前资料集合无法读取，未覆盖已有资料'); }
+            collectionDocument.value = JSON.stringify(incoming.concat(existing.filter((entry: LumiCollection) => !incoming.some((item: LumiCollection) => item.id === entry.id))));
+          }
+          const metadata = JSON.stringify(finalBackup);
+          const catalog = restored.concat(existingWorkspace);
+          await StorageService.restoreBackup(metadata, [{ key: 'workspace', value: JSON.stringify(catalog) }]);
+        });
+      });
       committed = true;
     } finally {
-      await fs.close(source);
-      if (!committed) { for (const output of created) { if (fs.accessSync(output)) { await fs.unlink(output); } } }
+      try { await fs.close(source); } catch (_) {}
+      if (!committed) {
+        for (const output of created) {
+          try { if (fs.accessSync(output)) { await fs.unlink(output); } } catch (_) {}
+        }
+      }
     }
   }
 }

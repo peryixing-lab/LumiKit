@@ -1,6 +1,6 @@
 {
-  "modelVersion": "26.0.0",
-  "description": "Please describe the basic information.",
+  "modelVersion": "26.0.1",
+  "description": "LumiKit HarmonyOS local-first personal utility workbench",
   "dependencies": {
   },
   "devDependencies": {

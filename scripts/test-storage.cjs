@@ -35,7 +35,7 @@ const modules = {
     preferences: {getPreferences: async () => ({get: async (key, fallback) => settings.get(key) ?? fallback, put: async (key, value) => settings.set(key,value), flush: async () => {}})},
     relationalStore: {getRdbStore: async () => db, SecurityLevel: {S2: 2}, ConflictResolution: {ON_CONFLICT_REPLACE: 1}}
   },
-  '@kit.ArkTS': {util: {generateRandomUUID: () => 'uuid-' + ++sequence, TextEncoder: class {encodeInto(value) {return new TextEncoder().encode(value);}}}}
+  '@kit.ArkTS': {util: {generateRandomUUID: () => 'uuid-' + ++sequence, TextEncoder: class {encodeInto(value) {return value.length === 0 ? undefined : new TextEncoder().encode(value);}}}}
 };
 const cache = new Map();
 function load(file) {
@@ -87,5 +87,12 @@ async function test(name, run) { await run(); passed++; console.log('PASS', name
     assert.equal(await store.getValue('workspace'),'[{"path":"restored"}]');
   });
   await test('multi-document mutation is atomic and failed write queue recovers', async () => { db.failKey='fail'; await assert.rejects(store.setValues([{key:'favorites',value:'[]'},{key:'fail',value:'[]'}])); db.failKey=''; assert.equal(await store.getValue('favorites'),'["hash"]'); await store.setValue('ok','[]'); assert.equal(await store.getValue('ok'),'[]'); });
+  await test('rejects empty string, duplicate document keys and malformed JSON with clear Chinese errors', async () => {
+    await store.setValue('notes', '');
+    assert.equal(await store.getValue('notes'), '');
+    await assert.rejects(store.restoreBackup(''), /这不是支持的集萤数据备份/);
+    await assert.rejects(store.restoreBackup('{not valid json'), /这不是支持的集萤数据备份/);
+    await assert.rejects(store.restoreBackup(backup([{key:'favorites',value:'[]'},{key:'favorites',value:'["json"]'}])), /备份中的数据格式无效/);
+  });
   console.log(`${passed} storage tests passed. (In-memory SDK double; device persistence still requires runtime validation.)`);
 })().catch(error => {console.error(error);process.exitCode=1;});

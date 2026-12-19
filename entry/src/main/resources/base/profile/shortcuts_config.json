@@ -1,0 +1,68 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "shortcut_doc_scan",
+      "label": "$string:shortcut_doc_scan",
+      "icon": "$media:ic_tool_doc_scan",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "com.lovexjy.LumiKit",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "lumiToolId": "doc-scan"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_image_compress",
+      "label": "$string:shortcut_image_compress",
+      "icon": "$media:ic_tool_image_compress",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "com.lovexjy.LumiKit",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "lumiToolId": "image-compress"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_material_packs",
+      "label": "$string:shortcut_material_packs",
+      "icon": "$media:ic_tools",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "com.lovexjy.LumiKit",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "lumiToolId": "material-packs"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_pdf_protect",
+      "label": "$string:shortcut_pdf_protect",
+      "icon": "$media:ic_tool_pdf_protect",
+      "visible": true,
+      "wants": [
+        {
+          "bundleName": "com.lovexjy.LumiKit",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "lumiToolId": "pdf-protect"
+          }
+        }
+      ]
+    }
+  ]
+}

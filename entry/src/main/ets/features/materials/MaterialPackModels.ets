@@ -56,7 +56,8 @@ export function validMaterialTemplate(template: LumiMaterialTemplate): boolean {
 export function materialFormatMatches(format: string, name: string): boolean {
   if (!LUMI_MATERIAL_FORMATS.includes(format)) { return false; }
   if (format === 'any') { return true; }
-  const extension = name.toLowerCase().split('.').pop() || '';
+  const dot = name.lastIndexOf('.');
+  const extension = dot > 0 ? name.substring(dot + 1).toLowerCase() : '';
   if (format === 'image') { return ['png', 'jpg', 'jpeg', 'webp', 'heic'].includes(extension); }
   if (format === 'jpeg') { return ['jpg', 'jpeg'].includes(extension); }
   if (format === 'text') { return ['txt', 'md', 'markdown'].includes(extension); }

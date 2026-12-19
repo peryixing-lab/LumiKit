@@ -10,17 +10,19 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = '/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node'
-CLI = '/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js'
-HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+NODE = os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node'
+CLI = os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli'
+HDC = os.environ.get('LUMI_HDC_BIN') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 
 
 def flatten(data):
@@ -57,7 +59,8 @@ class BusinessCheck:
         (self.out / 'business-results.json').write_text(json.dumps(self.report, ensure_ascii=False, indent=2))
 
     def cmd(self, *parts, timeout=30):
-        proc = subprocess.run([NODE, CLI, *map(str, parts), '--device', self.args.device], cwd=ROOT,
+        args_cmd = [CLI, *map(str, parts), '--device', self.args.device] if os.path.basename(CLI) == 'devecocli' else [NODE, CLI, *map(str, parts), '--device', self.args.device]
+        proc = subprocess.run(args_cmd, cwd=ROOT,
                               text=True, capture_output=True, timeout=timeout)
         if proc.returncode:
             raise RuntimeError((proc.stdout + proc.stderr)[-2400:])

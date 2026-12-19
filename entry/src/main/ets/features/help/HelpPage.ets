@@ -1,4 +1,5 @@
 import { curves } from '@kit.ArkUI';
+import { accessibility } from '@kit.AccessibilityKit';
 import { LumiBackHeader } from '../../components/LumiBackHeader';
 import { HELP_ARTICLES, HELP_SECTIONS, LumiHelpArticle, LumiHelpSection } from './HelpContent';
 import { LumiHelpRouteParam } from './HelpNavigation';
@@ -15,9 +16,26 @@ export struct HelpPage {
   @State private expandedSections: string[] = ['getting-started'];
   @State private expandedArticles: string[] = ['home'];
   @State private focusedArticleId: string = '';
+  @State private reduceMotion: boolean = false;
   @StorageProp('lumiBottomInset') private bottomInset: number = 0;
   private pathStack: NavPathStack = new NavPathStack();
   private readonly pageScroller: Scroller = new Scroller();
+  private listening: boolean = false;
+  private readonly motionListener: (enabled: boolean) => void = (enabled: boolean): void => {
+    this.reduceMotion = enabled;
+  };
+
+  aboutToAppear(): void {
+    try { this.reduceMotion = accessibility.isAnimationReduceEnabledSync(); } catch { this.reduceMotion = false; }
+    try {
+      accessibility.onAnimationReduceStateChange(this.motionListener);
+      this.listening = true;
+    } catch { this.listening = false; }
+  }
+
+  aboutToDisappear(): void {
+    if (this.listening) { try { accessibility.offAnimationReduceStateChange(this.motionListener); } catch {} }
+  }
 
   private openArticle(articleId: string): void {
     const article: LumiHelpArticle | undefined = HELP_ARTICLES.find((item: LumiHelpArticle): boolean =>
@@ -301,6 +319,7 @@ export struct HelpPage {
   }
 
   private modeTransition(): TransitionEffect {
+    if (this.reduceMotion) { return TransitionEffect.IDENTITY; }
     return TransitionEffect.asymmetric(
       TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 12 }))
         .animation({ duration: 220, curve: curves.cubicBezierCurve(0.23, 1, 0.32, 1) }),

@@ -2,6 +2,7 @@ import { TextAreaPageScroll } from '../../core/TextAreaPageScroll';
 import { LumiBackHeader } from '../../components/LumiBackHeader';
 import { LumiHelpNavigation } from '../help/HelpNavigation';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { taskpool } from '@kit.ArkTS';
 import { StorageService } from '../../core/StorageService';
 import {
   ColorConversion, DiffLine, MarkdownBlock, MarkdownInline, TimestampConversion,
@@ -90,22 +91,33 @@ export struct DeveloperPage {
   private draftTimer: number = -1;
   private toolId: string = 'json';
   private generation: number = 0;
+  private regexTask: taskpool.Task | undefined = undefined;
   private pathStack: NavPathStack = new NavPathStack();
   private readonly pageScroller: Scroller = new Scroller();
   private readonly primaryInputScroll: TextAreaPageScroll = new TextAreaPageScroll();
   private readonly secondaryInputScroll: TextAreaPageScroll = new TextAreaPageScroll();
 
+  private cancelRegex(): void {
+    if (this.regexTask) {
+      try { taskpool.cancel(this.regexTask); } catch (_) {}
+      this.regexTask = undefined;
+    }
+  }
+
   aboutToAppear(): void {
     this.activeToolId = findTool(this.toolId).id;
+    this.loadDraft(true).catch(() => {});
   }
 
   aboutToDisappear(): void {
+    this.cancelRegex();
     this.persistDraft().catch(() => {});
     this.generation++;
   }
 
   private selectTool(id: string, preserveInput: boolean = false): void {
     this.persistDraft().catch(() => {});
+    this.cancelRegex();
     this.generation++;
     this.activeToolId = findTool(id).id;
     this.mode = 0;
@@ -121,7 +133,7 @@ export struct DeveloperPage {
       this.otherInput = '';
     }
     this.updateMarkdown();
-    this.loadDraft().catch(() => { this.status = '草稿读取失败'; });
+    this.loadDraft(preserveInput).catch(() => { this.status = '草稿读取失败'; });
   }
 
   private scheduleDraft(): void {
@@ -136,19 +148,37 @@ export struct DeveloperPage {
     saved.mode = this.mode; saved.regexPattern = this.regexPattern; saved.regexFlags = this.regexFlags; saved.uuidCount = this.uuidCount;
     await StorageService.setValue('developer.draft.' + this.activeToolId, JSON.stringify(saved));
   }
-  private async loadDraft(): Promise<void> {
+  private async loadDraft(statusOnly: boolean = false): Promise<void> {
     const id = this.activeToolId; const generation = this.generation;
-    this.restoringDraft = true; if (this.draftTimer >= 0) { clearTimeout(this.draftTimer); this.draftTimer = -1; }
-    const enabled = await StorageService.getSetting('developerDraftsEnabled', 'false') === 'true';
-    const saved = JSON.parse(await StorageService.getValue('developer.draft.' + id, 'null')) as LumiDeveloperDraft;
-    this.restoringDraft = false;
-    if (id !== this.activeToolId || generation !== this.generation) { this.scheduleDraft(); return; }
-    this.draftEnabled = enabled;
-    if (enabled && saved && typeof saved.input === 'string' && typeof saved.otherInput === 'string' &&
-      saved.input.length <= 200000 && saved.otherInput.length <= 200000) {
-      this.input = saved.input; this.otherInput = saved.otherInput; this.mode = saved.mode;
-      this.regexPattern = saved.regexPattern; this.regexFlags = saved.regexFlags; this.uuidCount = saved.uuidCount;
-      this.updateMarkdown(); this.status = '已恢复本地草稿';
+    this.restoringDraft = true;
+    try {
+      if (this.draftTimer >= 0) { clearTimeout(this.draftTimer); this.draftTimer = -1; }
+      const enabled = await StorageService.getSetting('developerDraftsEnabled', 'false') === 'true';
+      const raw = await StorageService.getValue('developer.draft.' + id, 'null');
+      let saved: LumiDeveloperDraft | undefined = undefined;
+      try {
+        const parsed = JSON.parse(raw) as LumiDeveloperDraft | null;
+        if (parsed && typeof parsed === 'object') { saved = parsed; }
+      } catch (_) { saved = undefined; }
+      if (id !== this.activeToolId || generation !== this.generation) { this.scheduleDraft(); return; }
+      this.draftEnabled = enabled;
+      const maxLength = id === 'markdown' ? 30000 : 200000;
+      const maxMode = Math.max(0, this.modes().length - 1);
+      if (!statusOnly && enabled && saved && typeof saved.input === 'string' && typeof saved.otherInput === 'string' &&
+        saved.input.length <= maxLength && saved.otherInput.length <= 200000) {
+        this.input = saved.input;
+        this.otherInput = saved.otherInput;
+        this.mode = typeof saved.mode === 'number' && Number.isInteger(saved.mode) && saved.mode >= 0 && saved.mode <= maxMode ? saved.mode : 0;
+        this.regexPattern = typeof saved.regexPattern === 'string' && saved.regexPattern.length <= 500 ?
+          saved.regexPattern : '[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}';
+        this.regexFlags = typeof saved.regexFlags === 'string' && saved.regexFlags.length <= 5 ? saved.regexFlags : 'g';
+        this.uuidCount = typeof saved.uuidCount === 'string' && /^(?:[1-9]\d?|100)$/.test(saved.uuidCount.trim()) ?
+          saved.uuidCount.trim() : '1';
+        this.updateMarkdown();
+        this.status = '已恢复本地草稿';
+      }
+    } finally {
+      this.restoringDraft = false;
     }
   }
   private async setDraftEnabled(enabled: boolean): Promise<void> {
@@ -161,24 +191,46 @@ export struct DeveloperPage {
       }
     } catch (_) { this.status = '草稿设置未能保存'; }
   }
-  private async clearDraft(): Promise<void> {
-    this.changedInput(''); this.otherInput = ''; this.mode = 0; this.regexPattern = '[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}'; this.regexFlags = 'g'; this.uuidCount = '1'; await this.persistDraft(); this.status = '本工具的草稿已清空';
-  }
-
-  private changedInput(value: string, secondary: boolean = false): void {
+  private resetExecutionState(): void {
+    this.cancelRegex();
     this.generation++;
     this.isBusy = false;
-    if (secondary) {
-      this.otherInput = value;
-    } else {
-      this.input = value;
-    }
     this.output = '';
     this.error = '';
     this.status = '';
     this.colorPreview = '';
     this.differences = [];
     this.suggestion = '';
+  }
+
+  private async clearDraft(): Promise<void> {
+    this.input = '';
+    this.otherInput = '';
+    this.mode = 0;
+    this.regexPattern = '[\\w.+-]+@[\\w.-]+\\.[A-Za-z]{2,}';
+    this.regexFlags = 'g';
+    this.uuidCount = '1';
+    this.resetExecutionState();
+    this.updateMarkdown();
+    try {
+      await this.persistDraft();
+      this.status = '本工具的草稿已清空';
+    } catch (_) {
+      this.status = '草稿清空未保存，请重试';
+    }
+  }
+
+  private changedInput(value: string, secondary: boolean = false): void {
+    const current: string = secondary ? this.otherInput : this.input;
+    if (current === value) {
+      return;
+    }
+    if (secondary) {
+      this.otherInput = value;
+    } else {
+      this.input = value;
+    }
+    this.resetExecutionState();
     this.updateMarkdown();
   }
 
@@ -228,6 +280,7 @@ export struct DeveloperPage {
   private async copy(): Promise<void> {
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.output));
+      this.error = '';
       this.status = '已复制结果。';
     } catch (error) {
       this.error = '复制失败，请长按结果选择文本后复制。';
@@ -304,6 +357,7 @@ export struct DeveloperPage {
     this.output = '';
     this.differences = [];
     this.colorPreview = '';
+    this.cancelRegex();
     const currentGeneration: number = ++this.generation;
     this.isBusy = true;
     try {
@@ -339,7 +393,9 @@ export struct DeveloperPage {
         result = this.differences.map((line: DiffLine) =>
           (line.kind === 'add' ? '+ ' : line.kind === 'remove' ? '- ' : '  ') + line.text).join('\n');
       } else if (this.activeToolId === 'regex') {
-        result = await DeveloperRuntime.regex(this.regexPattern, this.regexFlags, this.input);
+        const task = DeveloperRuntime.createRegexTask(this.regexPattern, this.regexFlags, this.input);
+        this.regexTask = task;
+        result = await DeveloperRuntime.runRegexTask(task);
       }
       if (currentGeneration !== this.generation) {
         return;
@@ -351,7 +407,9 @@ export struct DeveloperPage {
           await StorageService.addHistory(this.activeToolId, findTool(this.activeToolId).title,
             '本地处理完成 · 未保存输入与结果正文');
         } catch (historyError) {
-          this.status = '处理完成，工具使用记录未能保存。';
+          if (currentGeneration === this.generation) {
+            this.status = '处理完成，工具使用记录未能保存。';
+          }
         }
       }
     } catch (caught) {
@@ -365,6 +423,7 @@ export struct DeveloperPage {
     } finally {
       if (currentGeneration === this.generation) {
         this.isBusy = false;
+        this.regexTask = undefined;
       }
     }
   }
@@ -379,6 +438,7 @@ export struct DeveloperPage {
           .backgroundColor(index === this.mode ? $r('app.color.surface') : Color.Transparent)
           .borderRadius(10).height(40).layoutWeight(1)
           .onClick(() => {
+            this.cancelRegex();
             this.mode = index;
             this.generation++;
             this.isBusy = false;
@@ -416,7 +476,7 @@ export struct DeveloperPage {
           .fontColor($r('app.color.text_secondary')).layoutWeight(1)
         if (!secondary) {
           Button('填入示例', { type: ButtonType.Normal }).fontSize(12).fontColor($r('app.color.brand'))
-            .backgroundColor(Color.Transparent).padding(0).height(28).onClick(() => this.loadExample())
+            .backgroundColor(Color.Transparent).padding(0).height(32).onClick(() => this.loadExample())
         }
       }.width('100%')
     }
@@ -430,13 +490,13 @@ export struct DeveloperPage {
       TextInput({ text: this.regexPattern, placeholder: '例如 \\d+' })
         .fontSize(14).fontFamily('monospace').height(48).borderRadius(10)
         .backgroundColor($r('app.color.soft_surface')).fontColor($r('app.color.text_primary')).maxLength(500)
-        .onChange((value: string) => { this.regexPattern = value; this.changedInput(this.input); })
+        .onChange((value: string) => { if (this.regexPattern !== value) { this.regexPattern = value; this.resetExecutionState(); } })
       Row({ space: 12 }) {
         Text('匹配标志').fontSize(13).fontColor($r('app.color.text_secondary'))
         TextInput({ text: this.regexFlags, placeholder: 'gimsu' }).height(42).layoutWeight(1).fontSize(14)
           .fontFamily('monospace').fontColor($r('app.color.text_primary'))
           .backgroundColor($r('app.color.soft_surface')).maxLength(5)
-          .onChange((value: string) => { this.regexFlags = value; this.changedInput(this.input); })
+          .onChange((value: string) => { if (this.regexFlags !== value) { this.regexFlags = value; this.resetExecutionState(); } })
       }.width('100%')
     }.width('100%').padding(18).borderRadius(20).backgroundColor($r('app.color.surface'))
   }

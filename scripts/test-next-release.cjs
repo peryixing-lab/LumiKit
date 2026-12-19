@@ -29,7 +29,7 @@ const systemReminders=new Map();let reminderSequence=0;
 const nativeModules = {
  '@kit.CalendarKit': {calendarManager:{}}, '@kit.AbilityKit': {}, '@kit.ShareKit': {}, '@kit.ArkData': {},
  '@kit.CoreFileKit': {fileIo:io}, '@kit.ImageKit': {}, '@kit.PDFKit': {}, '@kit.NotificationKit': {}, '@kit.BackgroundTasksKit': {reminderAgentManager:{ReminderType:{REMINDER_TYPE_CALENDAR:1},async publishReminder(request){for(const [id,entry] of systemReminders)if(entry.notificationId===request.notificationId)systemReminders.delete(id);const id=++reminderSequence;systemReminders.set(id,request);return id;},async cancelReminder(id){if(!systemReminders.delete(id))throw {code:1700003};}}},
- '@kit.ArkTS': {util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}},
+ '@kit.ArkTS': {taskpool:{execute(fn,...args){return Promise.resolve(fn(...args));}},util:{TextEncoder:class{encodeInto(text){return new TextEncoder().encode(text);}},TextDecoder:class{decodeToString(bytes){return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}}}},
  '@kit.BasicServicesKit':{zlib:{CompressFlushMode:{FINISH:4},ReturnStatus:{STREAM_END:1},async createZip(){return {
    async inflateInit2(){return 0;},async inflate(stream){const result=zlib.inflateRawSync(Buffer.from(stream.nextIn),{maxOutputLength:stream.availableOut});new Uint8Array(stream.nextOut).set(result);stream.totalOut=result.length;stream.totalIn=stream.nextIn.byteLength;this.stream=stream;return 1;},async getZStream(){return {totalIn:this.stream.totalIn,totalOut:this.stream.totalOut};},async inflateEnd(){}
  };}}}
@@ -42,7 +42,7 @@ function load(relative){
  const source=fs.readFileSync(file,'utf8').replace(/^@Concurrent\s*$/mg,'');
  const transpiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2021},reportDiagnostics:true});
  assert.equal(transpiled.diagnostics.length,0,transpiled.diagnostics.map(d=>d.messageText).join('\n'));
- vm.runInNewContext(transpiled.outputText,{exports,require:name=>nativeModules[name]||load(path.resolve(path.dirname(file),name)+'.ets'),Date,Math,Array,Map,Set,Uint8Array,DataView,ArrayBuffer,JSON,Number,String,Promise,Error});
+ vm.runInNewContext(transpiled.outputText,{exports,require:name=>nativeModules[name]||load(path.resolve(path.dirname(file),name)+'.ets'),canIUse:()=>true,Date,Math,Array,Map,Set,Uint8Array,DataView,ArrayBuffer,JSON,Number,String,Promise,Error});
  return exports;
 }
 const inventory=load('features/inventory/InventoryModels.ets');
@@ -56,7 +56,8 @@ const presets=load('features/files/FilePresets.ets');
 const reminders=load('features/inventory/InventoryReminders.ets');
 const plain=value=>JSON.parse(JSON.stringify(value));
 let passed=0;
-async function test(name,run){await run();passed++;console.log('PASS',name);}
+const withTimeout = require('./tests/with-timeout.cjs');
+async function test(name, run) { await withTimeout(name, run); passed++; console.log('PASS', name); }
 function zip(entries,method=8){
  let offset=0;const locals=[],centrals=[];
  for(const [name,content] of entries){
@@ -91,5 +92,29 @@ function zip(entries,method=8){
  await test('corruption and transactional failures leave metadata intact and remove staged files',async()=>{const workspace=files.directory(ctx);const before=fs.readdirSync(workspace).sort();const metadata=documents.get('inventory.items');forceRestoreFailure=true;await assert.rejects(backup.PortableBackup.restore(ctx,archive.path,()=>{}),/transaction/);forceRestoreFailure=false;assert.deepEqual(fs.readdirSync(workspace).sort(),before);assert.equal(documents.get('inventory.items'),metadata);const bytes=fs.readFileSync(archive.path);bytes[bytes.length-1]^=1;const corrupt=files.outputPath(ctx,'坏备份.lumibak');fs.writeFileSync(corrupt,bytes);await assert.rejects(backup.PortableBackup.restore(ctx,corrupt,()=>{}),/校验/);assert.equal(documents.get('inventory.items'),metadata);assert.deepEqual(fs.readdirSync(workspace).sort(),before.concat(path.basename(corrupt)).sort());});
  await test('complete backup refuses to silently omit missing attachments',async()=>{const saved=new Map(documents);documents.clear();const item=new inventory.InventoryItem();item.name='missing';item.attachments=[{id:'missing',name:'missing.pdf',path:ctx.filesDir+'/workspace/missing.pdf',size:10}];documents.set('inventory.items',JSON.stringify([item]));await assert.rejects(backup.PortableBackup.create(ctx,()=>{}),/附件缺失/);documents.clear();for(const [key,value] of saved)documents.set(key,value);});
  await test('portable manifest rejects length tampering before creating files',()=>{const manifest={format:'LumiKit.complete',version:2,metadata:JSON.stringify({format:'LumiKit.metadata',version:1,documents:[],history:[]}),files:[{source:'old',name:'a',size:3,crc:0}]};manifest.metadataCrc=backup.lumiCrc(new TextEncoder().encode(manifest.metadata));assert.throws(()=>backup.validatePortableManifest(manifest,4),/长度/);assert.throws(()=>backup.validatePortableManifest({...manifest,files:[...manifest.files,...manifest.files]},6),/清单/);});
+ await test('XLSX regression handles rPh, bare xf, single-quoted attrs, CJK/unstyle dates and size caps',()=>{
+  assert.deepEqual(plain(parser.xlsxSharedStrings('<sst><si><t>日本</t><rPh sb="0" eb="2"><t>にほん</t></rPh></si></sst>')),['日本']);
+  assert.equal(parser.xlsxAttribute('name="Tom\'s Budget" code=\'yyyy"年"\'','name'),"Tom's Budget");
+  assert.equal(parser.xlsxAttribute('name="Tom\'s Budget" code=\'yyyy"年"\'','code'),'yyyy"年"');
+  const styles=parser.xlsxDateStyles('<styleSheet><numFmts><numFmt numFmtId="200" formatCode="&quot;USD&quot;#,##0.00"/></numFmts><cellXfs><xf/><xf numFmtId="31"/><xf numFmtId="200"/></cellXfs></styleSheet>');
+  assert.deepEqual(plain(styles),[false,true,false]);
+  assert.equal(parser.xlsxSheetCsv('<c r="A1"><v>45292</v></c>',[],[true]),'"45292"');
+  assert.equal(parser.xlsxSheetCsv('<c r="A1" s="1"><v>0.5</v></c>',[],styles),'"12:00:00"');
+  assert.equal(parser.xlsxSheetCsv('<c r="A1" t="s"><v></v></c><c r="B1" t="b"></c>',['WRONG']),'');
+  const hugeXml=Array.from({length:20},(_,i)=>'<c r="A'+(i+1)+'" t="s"><v>0</v></c>').join('');
+  assert.throws(()=>parser.xlsxSheetCsv(hugeXml,['x'.repeat(250000)]),/4 MB/);
+ });
+ await test('portable backup checks missing inventory attachments and rejects empty metadata',async()=>{
+  const saved=new Map(documents);
+  try{
+   documents.clear();
+   const item=new inventory.InventoryItem();item.id='i1';item.name='缺附件物品';
+   item.attachments=[{id:'a1',name:'missing.jpg',path:ctx.filesDir+'/workspace/missing.jpg',size:5}];
+   documents.set('inventory.items',JSON.stringify([item]));
+   await assert.rejects(backup.PortableBackup.create(ctx,()=>{}),/附件缺失|missing/);
+   const emptyMetaManifest={format:'LumiKit.complete',version:2,createdAt:1,metadata:'',metadataCrc:backup.lumiCrc(new Uint8Array(0)),files:[]};
+   assert.throws(()=>backup.validatePortableManifest(emptyMetaManifest,0),/备份|清单|元/);
+  }finally{documents.clear();for(const [key,value]of saved)documents.set(key,value);}
+ });
  console.log(`${passed} next-release tests passed. Native SDK doubles are used for PDF, reminders and inflater; device checks remain separate.`);
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>fs.rmSync(scratch,{recursive:true,force:true}));

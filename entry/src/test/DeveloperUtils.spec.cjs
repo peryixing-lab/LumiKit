@@ -106,4 +106,17 @@ check('Paste recognition only suggests unambiguous supported structures', () => 
   assert.equal(tools.suggestTool('1700000000'), 'timestamp');
   assert.equal(tools.suggestTool('hello'), '');
 });
+check('Regression cases cover negative/leading-zero timestamps, invalid timezones, indented rules and snake_case', () => {
+  const negYear = tools.convertTimestamp('-62200000000000', 'ms');
+  assert.match(negYear.local, /^-\d{4}-\d{2}-\d{2}/);
+  assert.equal(tools.convertTimestamp('00000000001').seconds, '1');
+  assert.throws(() => tools.convertTimestamp('2026-01-01 12:00:00+99:99'));
+  const indentedRule = tools.parseMarkdown('first\n  ---\nsecond');
+  assert.deepEqual(indentedRule.map(block => block.kind), ['paragraph', 'rule', 'paragraph']);
+  const inlines = tools.markdownInlines('foo_bar_baz _italic_');
+  assert.equal(inlines[0].kind, 'text');
+  assert.equal(inlines[0].text, 'foo_bar_baz ');
+  assert.equal(inlines[1].kind, 'italic');
+  assert.equal(inlines[1].text, 'italic');
+});
 console.log(`${count} developer utility checks passed.`);

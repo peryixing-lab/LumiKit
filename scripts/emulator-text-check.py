@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Exercise text conversion, developer modes, clipboard and validation through native UI."""
-import argparse,json,subprocess,time
+import argparse,json,os,shutil,subprocess,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 a=argparse.ArgumentParser();a.add_argument('--device',default='127.0.0.1:5555');args=a.parse_args()
 OUT=ROOT/'docs/screenshots/emulator/text-flows';OUT.mkdir(parents=True,exist_ok=True)
-NODE='/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node';CLI='/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js';HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+NODE=os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node';CLI=os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli';HDC=os.environ.get('LUMI_HDC_BIN') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 results=[]
 def cmd(*parts):
- p=subprocess.run([NODE,CLI,*parts,'--device',args.device],cwd=ROOT,text=True,capture_output=True,timeout=30)
+ args_cmd=[CLI,*parts,'--device',args.device] if os.path.basename(CLI)=='devecocli' else [NODE,CLI,*parts,'--device',args.device]
+ p=subprocess.run(args_cmd,cwd=ROOT,text=True,capture_output=True,timeout=30)
  if p.returncode:raise RuntimeError((p.stdout+p.stderr)[-1200:])
  return p.stdout
 def flat(n):return [x for v in n for x in flat(v)] if isinstance(n,list) else [n]+[x for v in n.get('children',[]) for x in flat(v)]

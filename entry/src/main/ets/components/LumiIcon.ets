@@ -2,6 +2,8 @@ export function iconResource(name: string, muted: boolean = false): Resource {
   switch (name) {
     case 'tool-pdf-compress': return $r('app.media.ic_tool_pdf_compress');
     case 'tool-pdf-edit': return $r('app.media.ic_tool_pdf_edit');
+    case 'tool-doc-scan': return $r('app.media.ic_tool_doc_scan');
+    case 'tool-pdf-protect': return $r('app.media.ic_tool_pdf_protect');
     case 'tool-image-ocr': return $r('app.media.ic_tool_image_ocr');
     case 'tool-pdf-merge': return $r('app.media.ic_tool_pdf_merge');
     case 'tool-pdf-split': return $r('app.media.ic_tool_pdf_split');

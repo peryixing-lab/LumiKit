@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Validate new workbench on the dedicated emulator using visible controls; never reset app data."""
-import json, subprocess, time, argparse
+import json, os, shutil, subprocess, time, argparse
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NODE='/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node'
-CLI='/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js'
-HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+NODE=os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node'
+CLI=os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli'
+HDC=os.environ.get('LUMI_HDC_BIN') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 a=argparse.ArgumentParser();a.add_argument('--device',default='127.0.0.1:5557');a.add_argument('--phase',choices=['resume','finish','library','inventory','screenshots','organize','screenshots-finish','draft','draft-finish','resume-draft','thumbnails','image-compress','image-target','image-target-unmet','image-batch','image-batch-finish','pdf-compress','final-smoke','ocr-error'],default='resume');args=a.parse_args()
 OUT=ROOT/'docs/validation/three-rounds';OUT.mkdir(parents=True,exist_ok=True)
 reportpath=OUT/'ui-checks.json';checks=json.loads(reportpath.read_text()) if reportpath.exists() else []
 def cmd(*parts):
- p=subprocess.run([NODE,CLI,*parts,'--device',args.device],cwd=ROOT,capture_output=True,text=True,timeout=45)
+ args_cmd=[CLI,*parts,'--device',args.device] if os.path.basename(CLI)=='devecocli' else [NODE,CLI,*parts,'--device',args.device]
+ p=subprocess.run(args_cmd,cwd=ROOT,capture_output=True,text=True,timeout=45)
  if p.returncode:raise RuntimeError((p.stdout+p.stderr)[-1800:])
  (OUT/'last-command.log').write_text(' '.join(parts)+'\n'+p.stdout+p.stderr)
  return p.stdout

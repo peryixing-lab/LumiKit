@@ -1,21 +1,116 @@
-import { common } from '@kit.AbilityKit';
+import { common, wantConstant } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
-import { fileUri } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { DataTable, GroupSummary, NumericSummary } from '../features/files/DataEngine';
 import { FieldAnswer, FormField, FormResponse, fieldTypeName, LocalForm } from '../features/forms/FormModels';
 import { InventoryItem, LendingRecord, LocalAttachment, localDate } from '../features/inventory/InventoryModels';
 import { FileService } from './FileService';
+import { LumiEcosystemCallback } from './LaunchRoute';
 import { StorageService } from './StorageService';
 
+export class LumiSharedAsset {
+  placeholder: string = '';
+  path: string = '';
+  fileName: string = '';
+  mime: string = '';
+}
+
+class LumiAssetWireMeta {
+  placeholder: string = '';
+  uri: string = '';
+  fileName: string = '';
+  mime: string = '';
+}
+
 /**
- * Phase 2 Ecosystem Bridge for LumiKit (集萤):
- * Connects LumiKit's OCR, Analytics, Inventory, and Local Forms with
+ * Firefly Protocol v2 Ecosystem Bridge for LumiKit (集萤 2.0.0):
+ * Connects LumiKit's Document Scanner, OCR, Analytics, Inventory, and Local Forms with
  * LexiNote (知萤 Markdown knowledge base) and LexiGlow (词萤 English companion reader).
  */
 export class EcosystemBridge {
+  static readonly MAX_NOTE_ASSETS: number = 8;
+  static readonly SYNC_START: string = '<!-- lumikit://sync/start -->';
+  static readonly SYNC_END: string = '<!-- lumikit://sync/end -->';
+
   static yamlString(raw: string): string {
     return JSON.stringify((raw || '').replace(/[\r\n\u0000-\u001f]+/g, ' ').trim());
+  }
+
+  static makeSourceKey(kind: string, rawKey: string): string {
+    const cleanKind = (kind || 'note').toLowerCase().replace(/[^a-z0-9_-]+/g, '').slice(0, 24) || 'note';
+    const normalized = (rawKey || '').replace(/[\r\n\u0000-\u001f]+/g, ' ').trim().slice(0, 96);
+    if (!normalized) {
+      return `lumikit:${cleanKind}:default`;
+    }
+    return `lumikit:${cleanKind}:${normalized}`;
+  }
+
+  /** Workspace IDs begin with the creation timestamp and sequence, independent of display name. */
+  static workspaceSourceId(id: string): string {
+    const match = /^(\d+)_(\d+)_/.exec(id);
+    return match ? 'f' + Number(match[1]).toString(36) + '-' + match[2] : id;
+  }
+
+  /** LexiNote also looks up titles when a new key has no match. Keep the ID inside its title limit. */
+  private static syncTitle(title: string, sourceId: string): string {
+    if (!sourceId) { return title; }
+    const suffix = ' · ' + sourceId;
+    const stem = title.slice(0, Math.max(0, 160 - suffix.length)).replace(/[\uD800-\uDBFF]$/, '');
+    return stem + suffix;
+  }
+
+  static escapeMermaidLabel(raw: string): string {
+    return (raw || '未分组')
+      .replace(/[\r\n\u0000-\u001f]+/g, ' ')
+      .replace(/"/g, '”')
+      .replace(/:/g, '：')
+      .trim()
+      .slice(0, 18) || '未分组';
+  }
+
+  static buildAnalyticsMermaidPie(
+    groupHeader: string,
+    groups: GroupSummary[],
+    useSum: boolean = false
+  ): string {
+    if (!groups || groups.length === 0) {
+      return '';
+    }
+    const topGroups = groups.slice(0, 8);
+    let metricUsesSum = useSum;
+    if (metricUsesSum) {
+      const hasNegative = topGroups.some((g: GroupSummary): boolean => !Number.isFinite(g.sum) || g.sum < 0);
+      const sumTotal = topGroups.reduce((acc: number, g: GroupSummary): number => acc + (Number.isFinite(g.sum) ? g.sum : 0), 0);
+      if (hasNegative || sumTotal <= 0) {
+        metricUsesSum = false;
+      }
+    }
+    const sliceLines: string[] = [];
+    for (let i = 0; i < topGroups.length; i++) {
+      const group = topGroups[i];
+      const rawVal = metricUsesSum ? group.sum : group.count;
+      if (!Number.isFinite(rawVal) || rawVal <= 0) {
+        continue;
+      }
+      const label = EcosystemBridge.escapeMermaidLabel(group.label || '空值');
+      const numText = Number.isInteger(rawVal) ? rawVal.toString() : rawVal.toFixed(2).replace(/\.?0+$/, '');
+      sliceLines.push(`  "${label}" : ${numText}`);
+    }
+    if (sliceLines.length === 0) {
+      return '';
+    }
+    const cleanHeader = (groupHeader || '分组').replace(/[\r\n\u0000-\u001f]+/g, ' ').trim().slice(0, 20) || '分组';
+    const metricLabel = metricUsesSum ? '数值合计' : '记录占比';
+    const out: string[] = [
+      '```mermaid',
+      `pie title 按「${cleanHeader}」${metricLabel}`,
+    ];
+    for (let i = 0; i < sliceLines.length; i++) {
+      out.push(sliceLines[i]);
+    }
+    out.push('```');
+    return out.join('\n');
   }
 
   static escapeTableCell(raw: string): string {
@@ -26,7 +121,8 @@ export class EcosystemBridge {
   }
 
   static sanitizeMarkdownFileName(rawTitle: string, fallback: string = '集萤导出笔记'): string {
-    const cleaned = FileService.cleanName((rawTitle || '').replace(/\.(md|markdown|txt|csv|xlsx)$/i, '').trim());
+    const raw = (rawTitle || '').replace(/\.(md|markdown|txt|csv|xlsx)$/i, '').trim() || fallback;
+    const cleaned = FileService.cleanName(raw).replace(/\.md$/i, '');
     return `${(cleaned || fallback).slice(0, 80)}.md`;
   }
 
@@ -85,27 +181,38 @@ export class EcosystemBridge {
     title: string,
     ocrText: string,
     sourceFileName: string = '',
-    dateStr: string = localDate(new Date())
+    dateStr: string = localDate(new Date()),
+    imageAssetPlaceholder: string = '',
+    sourceId: string = ''
   ): string {
     const cleanTitle = (title || sourceFileName || 'OCR 文字识别摘录')
       .replace(/\.[^.]+$/, '')
       .trim() || 'OCR 文字识别摘录';
     const body = (ocrText || '').replace(/\r\n?/g, '\n').trim();
     const keywords = EcosystemBridge.extractEnglishKeywords(body, 8);
+    const sourceKey = EcosystemBridge.makeSourceKey('ocr', sourceId || sourceFileName || cleanTitle);
     const lines: string[] = [
       '---',
-      `title: ${EcosystemBridge.yamlString(cleanTitle)}`,
+      `title: ${EcosystemBridge.yamlString(EcosystemBridge.syncTitle(cleanTitle, sourceId))}`,
       'notebook: "资料摘录"',
       'tags: ["集萤OCR", "文字识别"]',
       'source_app: "LumiKit"',
       'source_uri: "lumikit://tool?id=image-ocr"',
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
       `source_file: ${EcosystemBridge.yamlString(sourceFileName || cleanTitle)}`,
       `captured_date: ${EcosystemBridge.yamlString(dateStr)}`,
       '---',
+      EcosystemBridge.SYNC_START
+    ];
+    if (imageAssetPlaceholder) {
+      const imgAlt = (sourceFileName || cleanTitle).replace(/[\[\]\r\n]/g, ' ').trim() || '识别原图';
+      lines.push(`![${imgAlt}](${imageAssetPlaceholder})`, '');
+    }
+    lines.push(
       '## 识别正文',
       '',
       body || '（暂无识别文本）'
-    ];
+    );
     if (keywords.length > 0) {
       const linkedWords = keywords.map((word: string): string =>
         `[[${word}]]（[词萤查词](lexiglow://word?spelling=${encodeURIComponent(word)})）`
@@ -121,9 +228,101 @@ export class EcosystemBridge {
     lines.push(
       '',
       '---',
-      `- **来源工具**：[在集萤中打开图片文字识别](lumikit://tool?id=image-ocr)${sourceFileName ? `（原文件：\`${sourceFileName}\`）` : ''}`
+      `- **来源工具**：[在集萤中打开图片文字识别](lumikit://tool?id=image-ocr)${sourceFileName ? `（原文件：\`${sourceFileName}\`）` : ''}`,
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人批注与双链',
+      ''
     );
     return lines.join('\n') + '\n';
+  }
+
+  static buildOcrInsertMarkdown(
+    ocrText: string,
+    sourceFileName: string = '',
+    imageAssetPlaceholder: string = ''
+  ): string {
+    const body = (ocrText || '').replace(/\r\n?/g, '\n').trim();
+    const lines: string[] = [];
+    if (imageAssetPlaceholder) {
+      const imgAlt = (sourceFileName || '识别原图').replace(/[\[\]\r\n]/g, ' ').trim() || '识别原图';
+      lines.push(`![${imgAlt}](${imageAssetPlaceholder})`, '');
+    }
+    if (body) {
+      lines.push(body);
+    }
+    lines.push(
+      '',
+      `> 来源：[集萤图片文字识别](lumikit://tool?id=image-ocr)${sourceFileName ? ` · \`${sourceFileName}\`` : ''}`
+    );
+    return lines.join('\n').trim() + '\n';
+  }
+
+  static buildScanNoteMarkdown(
+    title: string,
+    fileNames: string[],
+    assetPlaceholders: string[],
+    ocrText: string = '',
+    dateStr: string = localDate(new Date()),
+    sourceId: string = ''
+  ): string {
+    const cleanTitle = (title || '文档扫描归档').replace(/\.[^.]+$/, '').trim() || '文档扫描归档';
+    const sourceKey = EcosystemBridge.makeSourceKey('scan', sourceId || `${dateStr}_${cleanTitle}`);
+    const lines: string[] = [
+      '---',
+      `title: ${EcosystemBridge.yamlString(EcosystemBridge.syncTitle(cleanTitle, sourceId))}`,
+      'notebook: "扫描文档"',
+      'tags: ["集萤扫描", "文档扫描"]',
+      'source_app: "LumiKit"',
+      'source_uri: "lumikit://tool?id=doc-scan"',
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
+      `captured_date: ${EcosystemBridge.yamlString(dateStr)}`,
+      `page_count: ${EcosystemBridge.yamlString(String(Math.max(fileNames.length, assetPlaceholders.length)))}`,
+      '---',
+      EcosystemBridge.SYNC_START,
+      '## 扫描件',
+      ''
+    ];
+    for (let i = 0; i < assetPlaceholders.length; i++) {
+      const name = (fileNames[i] || `扫描件_${i + 1}`).replace(/[\[\]\r\n]/g, ' ').trim();
+      const target = assetPlaceholders[i];
+      const isPdf = /\.pdf$/i.test(name);
+      lines.push(isPdf ? `- 📄 [${name}](${target})` : `![${name}](${target})`);
+    }
+    if (ocrText.trim()) {
+      lines.push('', '## 识别正文', '', ocrText.replace(/\r\n?/g, '\n').trim());
+    }
+    lines.push(
+      '',
+      '---',
+      '- **来源工具**：[在集萤中打开文档扫描](lumikit://tool?id=doc-scan)',
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人批注与双链',
+      ''
+    );
+    return lines.join('\n') + '\n';
+  }
+
+  static buildScanInsertMarkdown(
+    fileNames: string[],
+    assetPlaceholders: string[],
+    ocrText: string = ''
+  ): string {
+    const lines: string[] = [];
+    for (let i = 0; i < assetPlaceholders.length; i++) {
+      const name = (fileNames[i] || `扫描件_${i + 1}`).replace(/[\[\]\r\n]/g, ' ').trim();
+      const target = assetPlaceholders[i];
+      const isPdf = /\.pdf$/i.test(name);
+      lines.push(isPdf ? `- 📄 [${name}](${target})` : `![${name}](${target})`);
+    }
+    const cleanOcr = (ocrText || '').replace(/\r\n?/g, '\n').trim();
+    if (cleanOcr) {
+      const quoted = cleanOcr.split('\n').map((line: string): string => `> ${line}`).join('\n');
+      lines.push('', '> [!NOTE] 集萤识别正文', quoted);
+    }
+    lines.push('', `> 来源：[集萤文档扫描](lumikit://tool?id=doc-scan)`);
+    return lines.join('\n').trim() + '\n';
   }
 
   private static formatStatNumber(value: number): string {
@@ -140,7 +339,10 @@ export class EcosystemBridge {
     numericIndex: number,
     stats: NumericSummary,
     groups: GroupSummary[],
-    dateStr: string = localDate(new Date())
+    dateStr: string = localDate(new Date()),
+    chartAssetPlaceholder: string = '',
+    useSumForChart: boolean = false,
+    sourceId: string = ''
   ): string {
     const cleanTitle = (sourceName || '未命名分析').replace(/\.(csv|xlsx)$/i, '').trim() || '未命名分析';
     const groupHeader = table.headers[fieldIndex] || '默认分组';
@@ -149,7 +351,9 @@ export class EcosystemBridge {
       (sum: number, row: string[]): number => sum + row.filter((val: string): boolean => val.trim() === '').length,
       0
     );
-    const reportTitle = `数据分析报告 · ${cleanTitle}`;
+    const reportTitle = EcosystemBridge.syncTitle(`数据分析报告 · ${cleanTitle}`, sourceId);
+    const sourceKey = EcosystemBridge.makeSourceKey('analytics', sourceId || cleanTitle);
+    const mermaidPie = EcosystemBridge.buildAnalyticsMermaidPie(groupHeader, groups, useSumForChart);
     const lines: string[] = [
       '---',
       `title: ${EcosystemBridge.yamlString(reportTitle)}`,
@@ -157,6 +361,7 @@ export class EcosystemBridge {
       'tags: ["集萤分析", "数据报告"]',
       'source_app: "LumiKit"',
       'source_uri: "lumikit://tool?id=analytics"',
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
       `dataset: ${EcosystemBridge.yamlString(cleanTitle)}`,
       `row_count: ${EcosystemBridge.yamlString(String(table.rows.length))}`,
       `column_count: ${EcosystemBridge.yamlString(String(table.headers.length))}`,
@@ -164,6 +369,7 @@ export class EcosystemBridge {
       `numeric_field: ${EcosystemBridge.yamlString(numericHeader)}`,
       `report_date: ${EcosystemBridge.yamlString(dateStr)}`,
       '---',
+      EcosystemBridge.SYNC_START,
       '## 01 数据概览',
       '',
       `- **数据规模**：共 **${table.rows.length}** 行 · **${table.headers.length}** 列（空单元格 ${emptyCells} 个）`,
@@ -177,11 +383,24 @@ export class EcosystemBridge {
       `| ${EcosystemBridge.escapeTableCell(numericHeader)} | ${stats.count} | ${stats.empty} | ${EcosystemBridge.formatStatNumber(stats.sum)} | ${stats.count > 0 ? EcosystemBridge.formatStatNumber(stats.mean) : '—'} | ${stats.count > 0 ? EcosystemBridge.formatStatNumber(stats.min) : '—'} | ${stats.count > 0 ? EcosystemBridge.formatStatNumber(stats.max) : '—'} |`
     ];
 
+    if (chartAssetPlaceholder || mermaidPie) {
+      lines.push('', '## 03 可视化图表', '');
+      if (chartAssetPlaceholder) {
+        lines.push(`![分组统计图 · ${cleanTitle}](${chartAssetPlaceholder})`);
+        if (mermaidPie) {
+          lines.push('');
+        }
+      }
+      if (mermaidPie) {
+        lines.push(mermaidPie);
+      }
+    }
+
     if (groups.length > 0) {
       const totalRows = Math.max(1, table.rows.length);
       lines.push(
         '',
-        `## 03 按「${groupHeader}」分组汇总`,
+        `## ${chartAssetPlaceholder || mermaidPie ? '04' : '03'} 按「${groupHeader}」分组汇总`,
         '',
         `| ${EcosystemBridge.escapeTableCell(groupHeader)} | 记录数 | 占总行数比 | ${EcosystemBridge.escapeTableCell(numericHeader)}合计 |`,
         '| :--- | :---: | :---: | :---: |'
@@ -199,7 +418,7 @@ export class EcosystemBridge {
       const dividerRow = headerRow.map((): string => ':---');
       lines.push(
         '',
-        `## 04 数据样本预览（前 ${Math.min(15, table.rows.length)} 行）`,
+        `## ${chartAssetPlaceholder || mermaidPie ? '05' : '04'} 数据样本预览（前 ${Math.min(15, table.rows.length)} 行）`,
         '',
         `| ${headerRow.join(' | ')} |`,
         `| ${dividerRow.join(' | ')} |`
@@ -216,7 +435,11 @@ export class EcosystemBridge {
     lines.push(
       '',
       '---',
-      '- **集萤联动**：[在集萤中打开本地数据分析](lumikit://tool?id=analytics)'
+      '- **集萤联动**：[在集萤中打开本地数据分析](lumikit://tool?id=analytics)',
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人分析与结论',
+      ''
     );
     return lines.join('\n') + '\n';
   }
@@ -224,11 +447,13 @@ export class EcosystemBridge {
   static buildInventoryMarkdown(
     item: InventoryItem,
     warrantyHint: string = '',
-    dateStr: string = localDate(new Date())
+    dateStr: string = localDate(new Date()),
+    imageAssetPlaceholders: string[] = []
   ): string {
     const cleanName = (item.name || '未命名物品').trim() || '未命名物品';
     const categoryTag = (item.category || '未分类').trim() || '未分类';
     const itemUri = `lumikit://inventory?itemId=${encodeURIComponent(item.id || 'item')}`;
+    const sourceKey = EcosystemBridge.makeSourceKey('item', item.id || cleanName);
     const activeLoan = item.lending.find((loan: LendingRecord): boolean => loan.returnedAt.length === 0);
     const statusText = item.archived
       ? '已归档'
@@ -243,6 +468,7 @@ export class EcosystemBridge {
       `tags: ["集萤物品", ${EcosystemBridge.yamlString(categoryTag)}]`,
       'source_app: "LumiKit"',
       `source_uri: ${EcosystemBridge.yamlString(itemUri)}`,
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
       `item_id: ${EcosystemBridge.yamlString(item.id)}`,
       `category: ${EcosystemBridge.yamlString(categoryTag)}`,
       `brand: ${EcosystemBridge.yamlString(item.brand)}`,
@@ -252,6 +478,18 @@ export class EcosystemBridge {
       `price: ${EcosystemBridge.yamlString(item.price)}`,
       `archived_date: ${EcosystemBridge.yamlString(dateStr)}`,
       '---',
+      EcosystemBridge.SYNC_START
+    ];
+
+    if (imageAssetPlaceholders.length > 0) {
+      for (let i = 0; i < imageAssetPlaceholders.length; i++) {
+        const photoLabel = imageAssetPlaceholders.length === 1 ? `${cleanName} 照片` : `${cleanName} 照片 ${i + 1}`;
+        lines.push(`![${photoLabel}](${imageAssetPlaceholders[i]})`);
+      }
+      lines.push('');
+    }
+
+    lines.push(
       '## 物品核心档案',
       '',
       '| 属性 | 内容 |',
@@ -263,7 +501,7 @@ export class EcosystemBridge {
       `| **购买价格** | ${item.price ? `¥ ${EcosystemBridge.escapeTableCell(item.price)}` : '未填写'} |`,
       `| **保修截止** | ${EcosystemBridge.escapeTableCell(item.warrantyDate ? `${item.warrantyDate}${warrantyHint ? `（${warrantyHint}）` : ''}` : '未填写')} |`,
       `| **购买渠道** | ${EcosystemBridge.escapeTableCell(item.channel || '未填写')} |`
-    ];
+    );
 
     if (item.notes && item.notes.trim()) {
       lines.push('', '## 使用心得与说明书备注', '', item.notes.trim());
@@ -289,7 +527,11 @@ export class EcosystemBridge {
     lines.push(
       '',
       '---',
-      `- **集萤联动**：[在集萤中打开「${cleanName}」物品档案](${itemUri})`
+      `- **集萤联动**：[在集萤中打开「${cleanName}」物品档案](${itemUri})`,
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人笔记与双链',
+      ''
     );
     return lines.join('\n') + '\n';
   }
@@ -297,6 +539,7 @@ export class EcosystemBridge {
   static buildFormResponseMarkdown(form: LocalForm, response: FormResponse): string {
     const title = (form.title || response.formTitle || '未命名表单').trim();
     const noteTitle = `${title} · 回答记录`;
+    const sourceKey = EcosystemBridge.makeSourceKey('form-response', response.id || `${form.id}_${response.submittedAt}`);
     const lines: string[] = [
       '---',
       `title: ${EcosystemBridge.yamlString(noteTitle)}`,
@@ -304,10 +547,12 @@ export class EcosystemBridge {
       `tags: ["集萤表单", ${EcosystemBridge.yamlString(title)}]`,
       'source_app: "LumiKit"',
       'source_uri: "lumikit://tool?id=forms"',
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
       `form_id: ${EcosystemBridge.yamlString(form.id)}`,
       `response_id: ${EcosystemBridge.yamlString(response.id)}`,
       `submitted_at: ${EcosystemBridge.yamlString(response.submittedAt)}`,
       '---',
+      EcosystemBridge.SYNC_START,
       `- **提交时间**：${response.submittedAt}`,
       '',
       '| 字段 | 填写内容 |',
@@ -324,7 +569,11 @@ export class EcosystemBridge {
     lines.push(
       '',
       '---',
-      '- **集萤联动**：[在集萤中打开本地表单](lumikit://tool?id=forms)'
+      '- **集萤联动**：[在集萤中打开本地表单](lumikit://tool?id=forms)',
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人备注与跟进',
+      ''
     );
     return lines.join('\n') + '\n';
   }
@@ -336,6 +585,7 @@ export class EcosystemBridge {
   ): string {
     const title = (form.title || '未命名表单').trim();
     const noteTitle = `${title} · 收集汇总报告`;
+    const sourceKey = EcosystemBridge.makeSourceKey('form', form.id || title);
     const lines: string[] = [
       '---',
       `title: ${EcosystemBridge.yamlString(noteTitle)}`,
@@ -343,10 +593,12 @@ export class EcosystemBridge {
       `tags: ["集萤表单", "表单汇总", ${EcosystemBridge.yamlString(title)}]`,
       'source_app: "LumiKit"',
       'source_uri: "lumikit://tool?id=forms"',
+      `source_key: ${EcosystemBridge.yamlString(sourceKey)}`,
       `form_id: ${EcosystemBridge.yamlString(form.id)}`,
       `response_count: ${EcosystemBridge.yamlString(String(responses.length))}`,
       `exported_date: ${EcosystemBridge.yamlString(dateStr)}`,
-      '---'
+      '---',
+      EcosystemBridge.SYNC_START
     ];
     if (form.description && form.description.trim()) {
       lines.push(`> ${form.description.trim()}`, '');
@@ -377,7 +629,8 @@ export class EcosystemBridge {
       for (const resp of responses.slice(0, 30)) {
         const rowCells: string[] = [EcosystemBridge.escapeTableCell(resp.submittedAt)];
         for (const col of cols) {
-          const matched = resp.answers.find((a: FieldAnswer): boolean => a.fieldId === col.id || a.label === col.label);
+          const matched = resp.answers.find((a: FieldAnswer): boolean => a.fieldId === col.id) ||
+            resp.answers.find((a: FieldAnswer): boolean => a.label === col.label);
           if (!matched) {
             rowCells.push('—');
           } else if (matched.type === 'attachment') {
@@ -393,7 +646,11 @@ export class EcosystemBridge {
     lines.push(
       '',
       '---',
-      '- **集萤联动**：[在集萤中打开本地表单](lumikit://tool?id=forms)'
+      '- **集萤联动**：[在集萤中打开本地表单](lumikit://tool?id=forms)',
+      EcosystemBridge.SYNC_END,
+      '',
+      '## 个人备注与跟进',
+      ''
     );
     return lines.join('\n') + '\n';
   }
@@ -412,14 +669,47 @@ export class EcosystemBridge {
           const rawVal = match[1].trim();
           if (rawVal.startsWith('"') && rawVal.endsWith('"')) {
             try {
-              return (JSON.parse(rawVal) as string).trim();
+              const parsed = (JSON.parse(rawVal) as string).trim();
+              if (parsed) { return parsed; }
             } catch (_) {}
           }
-          return rawVal.replace(/^['"]|['"]$/g, '').trim();
+          const stripped = rawVal.replace(/^['"]|['"]$/g, '').trim();
+          if (stripped) { return stripped; }
         }
       }
     }
     return (fallbackTitle || '集萤导出笔记').replace(/\.(md|markdown|txt|csv|xlsx)$/i, '').trim() || '集萤导出笔记';
+  }
+
+  private static prepareAssetMeta(assets: LumiSharedAsset[]): LumiAssetWireMeta[] {
+    const out: LumiAssetWireMeta[] = [];
+    if (assets.length > EcosystemBridge.MAX_NOTE_ASSETS) {
+      throw new Error('知萤每次最多接收 8 个附件，请分批发送');
+    }
+    for (let i = 0; i < assets.length; i++) {
+      const entry = assets[i];
+      if (!entry || !entry.path || !entry.placeholder) { throw new Error('附件信息不完整，请重新选择'); }
+      try {
+        if (!fs.accessSync(entry.path)) { throw new Error('附件不存在'); }
+        const meta = new LumiAssetWireMeta();
+        meta.placeholder = entry.placeholder;
+        meta.uri = fileUri.getUriFromPath(entry.path);
+        meta.fileName = FileService.cleanName(entry.fileName || entry.path.split('/').pop() || `asset_${i + 1}`);
+        meta.mime = entry.mime || FileService.mime(meta.fileName);
+        out.push(meta);
+      } catch (_) {
+        throw new Error('无法读取附件「' + entry.fileName + '」，未发送，请检查工作区文件');
+      }
+    }
+    return out;
+  }
+
+  private static readUriPermissionFlag(): number {
+    try {
+      return wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION;
+    } catch (_) {
+      return 1;
+    }
   }
 
   static async shareMarkdownToLexiNote(
@@ -427,40 +717,40 @@ export class EcosystemBridge {
     title: string,
     markdown: string,
     historyToolId: string = 'ecosystem-share',
-    historyLabel: string = '联动导出到知萤'
+    historyLabel: string = '联动导出到知萤',
+    assets: LumiSharedAsset[] = []
   ): Promise<string> {
     const normalized = (markdown || '').replace(/\r\n?/g, '\n');
     const content = normalized.endsWith('\n') ? normalized : `${normalized}\n`;
     const cleanTitle = EcosystemBridge.extractFrontmatterTitle(content, title);
     const fileName = EcosystemBridge.sanitizeMarkdownFileName(cleanTitle);
+    const assetMeta = EcosystemBridge.prepareAssetMeta(assets);
     const path = await FileService.writeText(ctx, fileName, content);
     await StorageService.addHistory(historyToolId, historyLabel, fileName, path);
+    const assetUris: string[] = assetMeta.map((item: LumiAssetWireMeta): string => item.uri);
 
-    const encodedTitle = encodeURIComponent(cleanTitle);
-    const encodedContent = encodeURIComponent(content);
-    const importUri = encodedContent.length <= 3200
-      ? `lexinote://import?source=LumiKit&workspace=${encodeURIComponent('集萤')}&title=${encodedTitle}&content=${encodedContent}`
-      : `lexinote://import?source=LumiKit&workspace=${encodeURIComponent('集萤')}&title=${encodedTitle}`;
-    const wantParams: Record<string, Object> = {
-      'lexinoteMarkdownTitle': cleanTitle,
-      'lexinoteMarkdownContent': content,
-      'lexinoteSourceApp': 'LumiKit',
-      'lexinoteWorkspaceName': '集萤'
-    };
-    try {
-      await ctx.startAbility({
-        bundleName: 'com.lovexjy.lexinote',
-        abilityName: 'EntryAbility',
-        uri: importUri,
-        parameters: wantParams
-      });
-      return path;
-    } catch (_) {
+    if (content.length <= 100000) {
+      const encodedTitle = encodeURIComponent(cleanTitle);
+      const encodedContent = encodeURIComponent(content);
+      const importUri = encodedContent.length <= 3200 && assetUris.length === 0
+        ? `lexinote://import?source=LumiKit&workspace=${encodeURIComponent('集萤')}&title=${encodedTitle}&content=${encodedContent}`
+        : `lexinote://import?source=LumiKit&workspace=${encodeURIComponent('集萤')}&title=${encodedTitle}`;
+      const wantParams: Record<string, Object> = {
+        'lexinoteMarkdownTitle': cleanTitle,
+        'lexinoteMarkdownContent': content,
+        'lexinoteSourceApp': 'LumiKit',
+        'lexinoteWorkspaceName': '集萤'
+      };
+      if (assetUris.length > 0) {
+        wantParams['ability.params.stream'] = assetUris;
+        wantParams['lexinoteAssetMeta'] = JSON.stringify(assetMeta);
+      }
       try {
         await ctx.startAbility({
           action: 'ohos.want.action.viewData',
           entities: ['entity.system.browsable'],
           uri: importUri,
+          flags: assetUris.length > 0 ? EcosystemBridge.readUriPermissionFlag() : undefined,
           parameters: wantParams
         });
         return path;
@@ -472,14 +762,60 @@ export class EcosystemBridge {
       uri: fileUri.getUriFromPath(path),
       title: fileName,
       label: 'FILE',
-      description: '集萤 LumiKit · 沉淀到知萤双链笔记 / 词萤伴读'
+      description: '集萤 LumiKit · 分享笔记文件'
     };
     const data = new systemShare.SharedData(record);
+    for (let i = 0; i < assetMeta.length; i++) {
+      const extra = assetMeta[i];
+      data.addRecord({
+        utd: EcosystemBridge.resolveShareUtd(extra.fileName),
+        uri: extra.uri,
+        title: extra.fileName,
+        label: 'FILE',
+        description: '集萤 LumiKit · 附带图表或扫描件'
+      });
+    }
     await new systemShare.ShareController(data).show(ctx, {
       previewMode: systemShare.SharePreviewMode.DEFAULT,
-      selectionMode: systemShare.SelectionMode.SINGLE
+      selectionMode: assetMeta.length > 0 ? systemShare.SelectionMode.BATCH : systemShare.SelectionMode.SINGLE
     });
     return path;
+  }
+
+  static async insertIntoLexiNote(
+    ctx: common.UIAbilityContext,
+    callback: LumiEcosystemCallback,
+    markdown: string,
+    historyToolId: string = 'ecosystem-insert',
+    historyLabel: string = '插回知萤当前笔记',
+    assets: LumiSharedAsset[] = []
+  ): Promise<void> {
+    const content = (markdown || '').replace(/\r\n?/g, '\n').trim();
+    if (!content) {
+      throw new Error('没有可插回知萤的内容');
+    }
+    const assetMeta = EcosystemBridge.prepareAssetMeta(assets);
+    const assetUris: string[] = assetMeta.map((item: LumiAssetWireMeta): string => item.uri);
+    const insertUri = `lexinote://insert?source=LumiKit&noteId=${encodeURIComponent(callback.noteId)}`;
+    const wantParams: Record<string, Object> = {
+      'lexinoteInsertAction': 'insert',
+      'lexinoteInsertNoteId': callback.noteId,
+      'lexinoteInsertNoteTitle': callback.noteTitle || '',
+      'lexinoteInsertMarkdown': content + '\n',
+      'lexinoteSourceApp': 'LumiKit'
+    };
+    if (assetUris.length > 0) {
+      wantParams['ability.params.stream'] = assetUris;
+      wantParams['lexinoteAssetMeta'] = JSON.stringify(assetMeta);
+    }
+    await StorageService.addHistory(historyToolId, historyLabel, callback.noteTitle || callback.noteId);
+    await ctx.startAbility({
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'],
+      uri: insertUri,
+      flags: assetUris.length > 0 ? EcosystemBridge.readUriPermissionFlag() : undefined,
+      parameters: wantParams
+    });
   }
 
   static async openInLexiGlow(
@@ -492,31 +828,49 @@ export class EcosystemBridge {
     if (!trimmed) {
       throw new Error('没有可发送的英文内容');
     }
+    const safeTitle = (title || '集萤 OCR 伴读').slice(0, 80);
+    const payloadText = asArticle ? trimmed.slice(0, 60000) : trimmed.slice(0, 4096);
+    const params: Record<string, Object> = asArticle
+      ? {
+          'route': 'sharedArticle',
+          'lexiglowSharedTitle': safeTitle,
+          'lexiglowSharedArticle': payloadText
+        }
+      : {
+          'route': 'shared',
+          'lexiglowSharedText': payloadText
+        };
+    const encodedTitle = encodeURIComponent(safeTitle);
+    const encodedBody = encodeURIComponent(payloadText.slice(0, 2400));
+    const linkUri = asArticle
+      ? `lexiglow://article?title=${encodedTitle}${encodedBody.length <= 2400 ? `&text=${encodedBody}` : ''}`
+      : `lexiglow://word?text=${encodedBody}`;
     try {
-      const params: Record<string, Object> = asArticle
-        ? {
-            'route': 'sharedArticle',
-            'lexiglowSharedTitle': (title || '集萤 OCR 伴读').slice(0, 80),
-            'lexiglowSharedArticle': trimmed.slice(0, 60000)
-          }
-        : {
-            'route': 'shared',
-            'lexiglowSharedText': trimmed.slice(0, 4096)
-          };
       await ctx.startAbility({
-        bundleName: 'com.lovexjy.lexiglow',
-        abilityName: 'EntryAbility',
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: linkUri,
         parameters: params
       });
-    } catch (_) {
-      await EcosystemBridge.shareMarkdownToLexiNote(
-        ctx,
-        title || '集萤OCR英文摘录',
-        EcosystemBridge.buildOcrNoteMarkdown(title || '集萤OCR英文摘录', trimmed),
-        'image-ocr',
-        '发送识别文本到词萤'
-      );
-    }
+      return;
+    } catch (_) {}
+
+    const baseName = FileService.cleanName(safeTitle.replace(/\.(txt|md)$/i, ''));
+    const fileName = `${baseName.slice(0, 80)}.txt`;
+    const path = await FileService.writeText(ctx, fileName, payloadText);
+    await StorageService.addHistory('image-ocr', '分享识别英文文本', fileName, path);
+    const record: systemShare.SharedRecord = {
+      utd: 'general.plain-text',
+      uri: fileUri.getUriFromPath(path),
+      title: fileName,
+      label: 'FILE',
+      description: '集萤 LumiKit · 发送至词萤或其他英文伴读应用'
+    };
+    const data = new systemShare.SharedData(record);
+    await new systemShare.ShareController(data).show(ctx, {
+      previewMode: systemShare.SharePreviewMode.DEFAULT,
+      selectionMode: systemShare.SelectionMode.SINGLE
+    });
   }
 
   static async openNoteInLexiNote(

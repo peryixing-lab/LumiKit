@@ -73,5 +73,16 @@ const get = async id => (await Tasks.list()).find(record => record.id === id);
     assert.equal(documents.get('tasks'), original); failRead = false;
     assert.equal((await Tasks.list()).length, 1);
   });
+  await test('remove deletes targeted terminal task without disturbing others', async () => {
+    const failedId = await Tasks.begin('pdf-compress', '压缩 PDF', ['/private/workspace/a.pdf']);
+    await Tasks.running(failedId);
+    await Tasks.fail(failedId, '未能完成');
+    const keepId = await Tasks.begin('image-convert', '图片转换', []);
+    await Tasks.complete(keepId, ['/private/workspace/b.png']);
+    assert.ok(await get(failedId));
+    await Tasks.remove(failedId);
+    assert.equal(await get(failedId), undefined);
+    assert.ok(await get(keepId));
+  });
   console.log(`${passed} durable task tests passed.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

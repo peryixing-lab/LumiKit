@@ -44,7 +44,7 @@ export class MarkdownBlock {
   constructor(kind: string, text: string) {
     this.kind = kind;
     this.text = text;
-    this.inlines = markdownInlines(text);
+    this.inlines = kind === 'code' ? [] : markdownInlines(text);
   }
 }
 
@@ -126,7 +126,12 @@ export function formatJson(input: string, compact: boolean = false): string {
 
 export function encodeBase64(input: string): string {
   const alphabet: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const encoded: string = encodeURIComponent(input);
+  let encoded: string = '';
+  try {
+    encoded = encodeURIComponent(input);
+  } catch (error) {
+    throw new Error('输入包含无效的 Unicode 代理字符，无法编码为 Base64。');
+  }
   const bytes: number[] = [];
   for (let index: number = 0; index < encoded.length; index++) {
     if (encoded.charAt(index) === '%') {
@@ -196,6 +201,10 @@ function padded(value: number, length: number = 2): string {
   return value.toString().padStart(length, '0');
 }
 
+function paddedYear(year: number): string {
+  return year < 0 ? '-' + Math.abs(year).toString().padStart(4, '0') : year.toString().padStart(4, '0');
+}
+
 export function convertTimestamp(input: string, unit: string = 'auto'): TimestampConversion {
   const source: string = input.trim();
   let milliseconds: number = 0;
@@ -204,7 +213,7 @@ export function convertTimestamp(input: string, unit: string = 'auto'): Timestam
     if (!Number.isSafeInteger(number)) {
       throw new Error('时间戳超出安全整数范围。');
     }
-    const isMilliseconds: boolean = unit === 'ms' || (unit === 'auto' && source.replace('-', '').length > 10);
+    const isMilliseconds: boolean = unit === 'ms' || (unit === 'auto' && Math.abs(number) >= 1e11);
     milliseconds = isMilliseconds ? number : number * 1000;
   } else {
     const dateMatch: RegExpMatchArray | null = source.match(
@@ -221,6 +230,12 @@ export function convertTimestamp(input: string, unit: string = 'auto'): Timestam
       Number(dateMatch[5]) > 59 || Number(dateMatch[6] || '0') > 59) {
       throw new Error('日期或时间无效，请检查月份、天数和时分秒。');
     }
+    if (dateMatch[8] && dateMatch[8] !== 'Z') {
+      const tzParts: string[] = dateMatch[8].substring(1).split(':');
+      if (Number(tzParts[0]) > 23 || Number(tzParts[1]) > 59) {
+        throw new Error('日期或时间无效，请检查月份、天数、时分秒和时区偏移。');
+      }
+    }
     milliseconds = new Date(source.replace(' ', 'T')).getTime();
   }
   const date: Date = new Date(milliseconds);
@@ -233,7 +248,7 @@ export function convertTimestamp(input: string, unit: string = 'auto'): Timestam
   const offset: number = -date.getTimezoneOffset();
   const zone: string = (offset >= 0 ? '+' : '-') + padded(Math.floor(Math.abs(offset) / 60)) + ':' +
     padded(Math.abs(offset) % 60);
-  result.local = padded(date.getFullYear(), 4) + '-' + padded(date.getMonth() + 1) + '-' + padded(date.getDate()) +
+  result.local = paddedYear(date.getFullYear()) + '-' + padded(date.getMonth() + 1) + '-' + padded(date.getDate()) +
     ' ' + padded(date.getHours()) + ':' + padded(date.getMinutes()) + ':' + padded(date.getSeconds()) +
     '.' + padded(date.getMilliseconds(), 3) + ' ' + zone;
   result.utc = date.toISOString();
@@ -315,8 +330,8 @@ export function convertColor(input: string): ColorConversion {
 }
 
 export function compareLines(before: string, after: string): DiffLine[] {
-  const left: string[] = before.replace(/\r\n/g, '\n').split('\n');
-  const right: string[] = after.replace(/\r\n/g, '\n').split('\n');
+  const left: string[] = before.replace(/\r\n?/g, '\n').split('\n');
+  const right: string[] = after.replace(/\r\n?/g, '\n').split('\n');
   if (left.length > 300 || right.length > 300 || before.length + after.length > 40000) {
     throw new Error('文本对比每侧最多 300 行，总计最多 40,000 个字符。');
   }
@@ -362,8 +377,13 @@ export function testRegex(pattern: string, flags: string, input: string): string
   }
   const expression: RegExp = new RegExp(pattern, flags);
   const matches: string[] = [];
+  let hasMore: boolean = false;
   let match: RegExpExecArray | null = expression.exec(input);
-  while (match !== null && matches.length < 200) {
+  while (match !== null) {
+    if (matches.length >= 200) {
+      hasMore = true;
+      break;
+    }
     let line: string = '[' + match.index + '–' + (match.index + match[0].length) + '] ' + JSON.stringify(match[0]);
     for (let index: number = 1; index < match.length; index++) {
       line += '\n    分组 ' + index + ': ' + (match[index] === undefined ? '未参与匹配' : JSON.stringify(match[index]));
@@ -373,30 +393,42 @@ export function testRegex(pattern: string, flags: string, input: string): string
       break;
     }
     if (match[0].length === 0) {
-      // Advance by a complete code point with Unicode matching to avoid looping
-      // on the low surrogate of an astral character.
+      // Advance by a complete code point with Unicode matching only when a valid surrogate pair exists.
       const code: number = input.charCodeAt(expression.lastIndex);
-      expression.lastIndex += expression.unicode && code >= 0xD800 && code <= 0xDBFF ? 2 : 1;
+      const nextCode: number = input.charCodeAt(expression.lastIndex + 1);
+      expression.lastIndex += expression.unicode && code >= 0xD800 && code <= 0xDBFF &&
+        nextCode >= 0xDC00 && nextCode <= 0xDFFF ? 2 : 1;
     }
     match = expression.exec(input);
   }
   if (matches.length === 0) {
     return '没有找到匹配项。';
   }
-  return '找到 ' + matches.length + (matches.length === 200 ? ' 项（最多展示 200 项）' : ' 项匹配') +
+  return '找到 ' + matches.length + (hasMore ? ' 项（最多展示 200 项）' : ' 项匹配') +
     '\n位置按 UTF-16 字符索引计数，从 0 开始。\n\n' + matches.join('\n\n');
 }
 
 export function markdownInlines(input: string): MarkdownInline[] {
-  const pattern: RegExp = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*]+\*|_[^_]+_|\[[^\]]+\]\([^)]+\))/g;
+  const pattern: RegExp = /(\*\*[^*\n]{1,1000}\*\*|__[^_\n]{1,1000}__|`[^`\n]{1,1000}`|\*[^*\n]{1,1000}\*|(?:^|[^A-Za-z0-9_])_[^_\n]{1,1000}_(?![A-Za-z0-9_])|\[[^\]\n]{1,300}\]\([^)\n]{1,1000}\))/g;
   const output: MarkdownInline[] = [];
   let position: number = 0;
   let match: RegExpExecArray | null = pattern.exec(input);
   while (match !== null) {
+    const token: string = match[0];
+    if (!token.startsWith('**') && !token.startsWith('__') && !token.startsWith('`') &&
+      !token.startsWith('*') && !token.startsWith('[') && token.includes('_')) {
+      const markerIndex: number = token.indexOf('_');
+      if (match.index + markerIndex > position) {
+        output.push(new MarkdownInline(input.substring(position, match.index + markerIndex)));
+      }
+      output.push(new MarkdownInline(token.substring(markerIndex + 1, token.length - 1), 'italic'));
+      position = match.index + token.length;
+      match = pattern.exec(input);
+      continue;
+    }
     if (match.index > position) {
       output.push(new MarkdownInline(input.substring(position, match.index)));
     }
-    const token: string = match[0];
     if (token.startsWith('**') || token.startsWith('__')) {
       output.push(new MarkdownInline(token.substring(2, token.length - 2), 'bold'));
     } else if (token.startsWith('`')) {
@@ -417,7 +449,7 @@ export function markdownInlines(input: string): MarkdownInline[] {
 
 export function parseMarkdown(input: string): MarkdownBlock[] {
   const source: string = input.substring(0, 30000);
-  const lines: string[] = source.replace(/\r\n/g, '\n').split('\n');
+  const lines: string[] = source.replace(/\r\n?/g, '\n').split('\n');
   const blocks: MarkdownBlock[] = [];
   let inCode: boolean = false;
   let code: string = '';
@@ -425,7 +457,8 @@ export function parseMarkdown(input: string): MarkdownBlock[] {
   for (let index: number = 0; index < lines.length; index++) {
     const line: string = lines[index];
     const isFence: boolean = /^\s*```/.test(line);
-    if (!inCode && (line.trim().length === 0 || isFence || /^(#{1,6} |[-*+] |\d+\. |> |---+$)/.test(line))) {
+    if (!inCode && (line.trim().length === 0 || isFence || /^---+$/.test(line.trim()) ||
+      /^(#{1,6} |[-*+] |\d+\. |> )/.test(line))) {
       if (paragraph.length > 0) {
         blocks.push(new MarkdownBlock('paragraph', paragraph));
         paragraph = '';

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """UI acceptance on a dedicated test emulator. No production device is reset."""
-import json, subprocess, time, argparse
+import json, os, shutil, subprocess, time, argparse
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NODE='/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node'
-CLI='/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js'
+NODE=os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node'
+CLI=os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli'
+HDC=os.environ.get('LUMI_HDC_BIN') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 p=argparse.ArgumentParser();p.add_argument('--device',required=True);p.add_argument('--phase',choices=['all','files','data'],default='all');args=p.parse_args()
 OUT=ROOT/'docs/validation/next-release';OUT.mkdir(parents=True,exist_ok=True)
 results=[]
 if args.phase=='files' and (OUT/'ui-checks.json').exists():results=json.loads((OUT/'ui-checks.json').read_text()).get('passed',[])
 def cmd(*parts):
- proc=subprocess.run([NODE,CLI,*parts,'--device',args.device],cwd=ROOT,capture_output=True,text=True,timeout=35)
+ args_cmd=[CLI,*parts,'--device',args.device] if os.path.basename(CLI)=='devecocli' else [NODE,CLI,*parts,'--device',args.device]
+ proc=subprocess.run(args_cmd,cwd=ROOT,capture_output=True,text=True,timeout=35)
  if proc.returncode:raise RuntimeError((proc.stdout+proc.stderr)[-1200:])
  return proc.stdout
 def flatten(data):
@@ -39,9 +41,9 @@ def check(name,condition):
  results.append(name);print('PASS '+name,flush=True)
 def text():return '\n'.join(n.get('text','') for n in nodes())
 def dismiss_keyboard():
- subprocess.run(['/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc','-t',args.device,'shell','uitest uiInput keyEvent Back'],check=True,capture_output=True,timeout=10);time.sleep(.25)
+ subprocess.run([HDC,'-t',args.device,'shell','uitest uiInput keyEvent Back'],check=True,capture_output=True,timeout=10);time.sleep(.25)
 def enter_search(key):
- tap('nav-tab-1',scroll=False);tap('tool-search',scroll=False);subprocess.run(['/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc','-t',args.device,'shell','uitest uiInput keyEvent 2072 2017'],check=True,capture_output=True,timeout=10);cmd('ui','text',key);dismiss_keyboard()
+ tap('nav-tab-1',scroll=False);tap('tool-search',scroll=False);subprocess.run([HDC,'-t',args.device,'shell','uitest uiInput keyEvent 2072 2017'],check=True,capture_output=True,timeout=10);cmd('ui','text',key);dismiss_keyboard()
 def open_tool(key):
  enter_search(key);tap('tool-'+key)
 if __name__ == '__main__':

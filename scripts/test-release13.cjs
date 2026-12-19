@@ -37,7 +37,7 @@ async function test(name, run) { await run(); passed++; console.log('PASS', name
     assert.deepEqual(ids([file('1.png', 'image/png'), file('2.jpg', 'image/jpeg')]), ['image-compress', 'images-pdf', 'file-workspace']);
   });
   await test('incoming PDFs and spreadsheets offer operations that accept their file count', () => {
-    assert.deepEqual(ids([file('a.pdf', 'application/pdf')]), ['pdf-compress', 'pdf-edit', 'file-workspace']);
+    assert.deepEqual(ids([file('a.pdf', 'application/pdf')]), ['pdf-compress', 'pdf-edit', 'pdf-protect', 'file-workspace']);
     assert.deepEqual(ids([file('a.pdf', 'application/pdf'), file('b.pdf', 'application/pdf')]), ['pdf-merge', 'file-workspace']);
     assert.deepEqual(ids([file('a.XLSX', 'application/octet-stream')]), ['analytics', 'file-workspace']);
     assert.deepEqual(ids([file('a.csv', 'text/csv')]), ['analytics', 'file-workspace']);

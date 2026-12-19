@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Exercise visible LumiKit UI through documented DevEco CLI commands; preserve screenshots and results."""
-import argparse, json, subprocess, time
+import argparse, json, os, shutil, subprocess, time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-NODE='/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node'
-CLI='/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js'
-HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+NODE=os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node'
+CLI=os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli'
+HDC=os.environ.get('LUMI_HDC_BIN') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 a=argparse.ArgumentParser();a.add_argument('--device',default='127.0.0.1:5555');a.add_argument('--start',type=int,default=0);a.add_argument('--end',type=int,default=22);a.add_argument('--output',default='docs/screenshots/emulator/phone-light');a.add_argument('--visual-only',action='store_true');a.add_argument('--theme',choices=['light','dark']);args=a.parse_args()
 OUT=ROOT/args.output;OUT.mkdir(parents=True,exist_ok=True)
 results=[]
 def cmd(*parts,timeout=20):
- p=subprocess.run([NODE,CLI,*parts,'--device',args.device],cwd=ROOT,text=True,capture_output=True,timeout=timeout)
+ args_cmd=[CLI,*parts,'--device',args.device] if os.path.basename(CLI)=='devecocli' else [NODE,CLI,*parts,'--device',args.device]
+ p=subprocess.run(args_cmd,cwd=ROOT,text=True,capture_output=True,timeout=timeout)
  if p.returncode:raise RuntimeError((p.stdout+p.stderr)[-1600:])
  return p.stdout
 def layout():return json.loads(cmd('ui','layout','--format','json'))

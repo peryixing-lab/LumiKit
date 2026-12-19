@@ -27,6 +27,22 @@ export class BackupDelivery {
     return new LumiBackupDelivery();
   }
 
+  static async reconcile(ctx: common.UIAbilityContext): Promise<LumiBackupDelivery> {
+    const state = await BackupDelivery.load();
+    if (state.path && !state.exportedAt) {
+      try {
+        FileService.assertOwned(ctx, state.path);
+      } catch (_) {
+        const cleaned = new LumiBackupDelivery();
+        cleaned.lastExportedAt = state.lastExportedAt;
+        cleaned.lastExportedName = state.lastExportedName;
+        await StorageService.setSetting('backup.delivery', JSON.stringify(cleaned));
+        return cleaned;
+      }
+    }
+    return state;
+  }
+
   static async generated(file: WorkspaceFile): Promise<LumiBackupDelivery> {
     const previous = await BackupDelivery.load();
     const state = new LumiBackupDelivery();

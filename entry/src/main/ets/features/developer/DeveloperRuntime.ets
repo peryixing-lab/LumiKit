@@ -9,6 +9,9 @@ function regexTask(pattern: string, flags: string, input: string): string {
 
 export class DeveloperRuntime {
   static async sha256(input: string): Promise<string> {
+    if (!canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+      throw new Error('当前设备不支持系统哈希计算服务');
+    }
     const digest = cryptoFramework.createMd('SHA256');
     // The native TextEncoder returns undefined for an empty string, despite its declared return type.
     if (input.length > 0) {
@@ -34,10 +37,17 @@ export class DeveloperRuntime {
     return values.join('\n');
   }
 
-  static async regex(pattern: string, flags: string, input: string): Promise<string> {
-    const task: taskpool.Task = new taskpool.Task(regexTask, pattern, flags, input);
+  static createRegexTask(pattern: string, flags: string, input: string): taskpool.Task {
+    return new taskpool.Task(regexTask, pattern, flags, input);
+  }
+
+  static async runRegexTask(task: taskpool.Task): Promise<string> {
     // Isolate matching from the UI thread. A pathological expression is stopped
     // by the SDK task timeout instead of freezing the page.
     return await taskpool.execute(task, { timeout: 1500 }) as string;
+  }
+
+  static async regex(pattern: string, flags: string, input: string): Promise<string> {
+    return await DeveloperRuntime.runRegexTask(DeveloperRuntime.createRegexTask(pattern, flags, input));
   }
 }

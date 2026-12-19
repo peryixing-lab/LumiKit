@@ -1,6 +1,7 @@
 import { OcrService } from '../ocr/OcrService';
 import { LumiReceiptCandidates, receiptCandidates } from './ReceiptCandidates';
 import { curves } from '@kit.ArkUI';
+import { LumiDialog } from '../../core/LumiDialog';
 import { TextAreaPageScroll } from '../../core/TextAreaPageScroll';
 import { LumiBackHeader } from '../../components/LumiBackHeader';
 import { LumiHelpNavigation } from '../help/HelpNavigation';
@@ -13,7 +14,7 @@ import { FileService, WorkspaceFile } from '../../core/FileService';
 import { InventoryReminders, inventoryReminderPlans } from './InventoryReminders';
 import { LumiRecordRouteParam } from '../../core/IncomingRequest';
 import { InventoryFiles } from './InventoryFiles';
-import { EcosystemBridge } from '../../core/EcosystemBridge';
+import { EcosystemBridge, LumiSharedAsset } from '../../core/EcosystemBridge';
 
 @Builder
 export function inventoryBuilder() {
@@ -40,7 +41,9 @@ export struct InventoryPage {
   private lastCategory: string = '未分类';
   @State private borrower: string = '';
   @State private ready: boolean = false;
+  @State private loadFailed: boolean = false;
   @State private busy: boolean = false;
+  @State private remindersEnabled: boolean = false;
   @State private reminderWarning: string = '';
   @State private calendarReminders: boolean = false;
   @State private message: string = '';
@@ -65,17 +68,15 @@ export struct InventoryPage {
       const saved = this.items.find((item: InventoryItem) => item.id === this.draft.id);
       const changed = saved ? JSON.stringify(saved) !== JSON.stringify(this.draft) :
         this.draft.name.length > 0 || this.draft.brand.length > 0 || this.draft.model.length > 0 ||
-        this.draft.category !== '未分类' || this.draft.purchaseDate.length > 0 || this.draft.price.length > 0 ||
-        this.draft.warrantyDate.length > 0 || this.draft.channel.length > 0 || this.draft.notes.length > 0 ||
-        this.draft.attachments.length > 0;
+        this.draft.category !== this.lastCategory || this.draft.purchaseDate.length > 0 || this.draft.price.length > 0 ||
+        this.draft.warrantyDate.length > 0 || Boolean(this.draft.warrantyReminderDate) || this.draft.channel.length > 0 ||
+        this.draft.notes.length > 0 || this.draft.attachments.length > 0;
       if (changed) {
         this.confirmingBack = true;
         try {
-          const result = await this.getUIContext().getPromptAction().showDialog({
-            title: '放弃未保存的修改？', message: '返回后，这次对物品档案的修改将被丢弃。',
-            buttons: [{ text: '继续编辑', color: '#66758A' }, { text: '放弃修改', color: '#D74747' }]
-          });
-          if (result.index !== 1) { return; }
+          const confirmed = await LumiDialog.confirm(this.getUIContext(), '放弃未保存的修改？',
+            '返回后，这次对物品档案的修改将被丢弃。', '放弃修改', '继续编辑', true);
+          if (!confirmed) { return; }
         } catch (error) { return; }
         finally { this.confirmingBack = false; }
       }
@@ -87,16 +88,21 @@ export struct InventoryPage {
   }
 
   private async load(): Promise<void> {
+    this.loadFailed = false;
     try {
       const items = JSON.parse(await StorageService.getValue('inventory.items', '[]')) as InventoryItem[];
       if (!Array.isArray(items) || !items.every(validInventoryItem)) { throw new Error('物品格式无效'); }
       this.items = items;
       this.lastCategory = await StorageService.getSetting('inventoryLastCategory', '未分类');
       this.calendarReminders = await StorageService.getSetting('inventoryReminderBackend', 'agent') === 'calendar';
+      this.remindersEnabled = await StorageService.getSetting('inventoryRemindersEnabled', 'false') === 'true';
       const selected = items.find((item: InventoryItem) => item.id === this.recordId);
       if (selected) { this.openItem(selected, 'detail'); }
       if (this.pendingCreate) { this.pendingCreate = false; this.createItem(); }
-    } catch (error) { this.message = '物品暂时无法读取，请返回后重试。'; }
+    } catch (error) {
+      this.loadFailed = true;
+      this.message = '物品暂时无法读取，请返回后重试。';
+    }
     this.ready = true;
   }
 
@@ -124,8 +130,9 @@ export struct InventoryPage {
     if (!item.warrantyDate || item.archived || !isValidDate(item.warrantyDate)) { return ''; }
     const parts = item.warrantyDate.split('-').map((part: string) => Number(part));
     const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const days = Math.ceil((new Date(parts[0], parts[1] - 1, parts[2]).getTime() - today.getTime()) / 86400000);
+    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const targetUtc = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+    const days = Math.round((targetUtc - todayUtc) / 86400000);
     if (days < 0) { return '保修已到期'; }
     if (days <= 30) { return days === 0 ? '保修今日到期' : `保修剩余 ${days} 天`; }
     return '';
@@ -153,6 +160,7 @@ export struct InventoryPage {
   }
 
   private createItem(): void {
+    if (this.loadFailed) { this.toast('物品数据未就绪，请返回后重试'); return; }
     this.draft = new InventoryItem(); this.expandedDetails = false; this.showReceipt = false; this.receiptText = ''; this.receiptPath = '';
     this.draft.category = this.lastCategory;
     this.draft.id = newLocalId('item');
@@ -177,10 +185,13 @@ export struct InventoryPage {
   }
 
   private async save(): Promise<void> {
+    if (this.busy || this.loadFailed) { return; }
     if (!this.draft.name.trim()) { this.message = '请填写物品名称'; return; }
-    if (this.draft.price && (!Number.isFinite(Number(this.draft.price)) || Number(this.draft.price) < 0)) {
+    const priceText = this.draft.price.trim();
+    if (priceText && (!Number.isFinite(Number(priceText)) || Number(priceText) < 0)) {
       this.message = '价格需填写不小于 0 的数字'; return;
     }
+    this.draft.price = priceText;
     if ((this.draft.purchaseDate && !isValidDate(this.draft.purchaseDate)) ||
       (this.draft.warrantyDate && !isValidDate(this.draft.warrantyDate))) {
       this.message = '日期请使用 YYYY-MM-DD 格式'; return;
@@ -190,21 +201,28 @@ export struct InventoryPage {
     this.draft.category = this.draft.category.trim() || '未分类';
     const next = this.items.filter((item: InventoryItem) => item.id !== this.draft.id);
     next.unshift(JSON.parse(JSON.stringify(this.draft)) as InventoryItem);
-    if (await this.persist(next, '保存物品档案')) { this.lastCategory = this.draft.category; await StorageService.setSetting('inventoryLastCategory', this.lastCategory); this.mode = 'detail'; this.message = ''; this.toast('已保存'); }
+    if (await this.persist(next, '保存物品档案')) {
+      this.lastCategory = this.draft.category;
+      try { await StorageService.setSetting('inventoryLastCategory', this.lastCategory); } catch (_) {}
+      if (this.category !== '全部' && !this.categories().includes(this.category)) { this.category = '全部'; }
+      this.mode = 'detail'; this.message = ''; this.toast('已保存');
+    }
   }
 
-  private async saveStatus(): Promise<void> {
+  private async saveStatus(): Promise<boolean> {
     const next = this.items.map((item: InventoryItem) => item.id === this.draft.id ? this.draft : item);
     if (await this.persist(next, '更新物品状态')) {
       this.draft = JSON.parse(JSON.stringify(this.draft)) as InventoryItem;
       this.toast('状态已更新');
-    } else {
-      const saved = this.items.find((item: InventoryItem) => item.id === this.draft.id);
-      if (saved) { this.draft = JSON.parse(JSON.stringify(saved)) as InventoryItem; }
+      return true;
     }
+    const saved = this.items.find((item: InventoryItem) => item.id === this.draft.id);
+    if (saved) { this.draft = JSON.parse(JSON.stringify(saved)) as InventoryItem; }
+    return false;
   }
 
   private async lend(): Promise<void> {
+    if (this.busy || this.loadFailed) { return; }
     if (!this.borrower.trim()) { this.toast('请填写借用人'); return; }
     if (this.dueDate && !isValidDate(this.dueDate)) { this.toast('预计归还日期请使用 YYYY-MM-DD'); return; }
     const loan = new LendingRecord();
@@ -213,11 +231,14 @@ export struct InventoryPage {
     loan.borrower = this.borrower.trim();
     loan.lentAt = localDate(new Date());
     this.draft.lending = [loan].concat(this.draft.lending);
-    await this.saveStatus();
-    this.borrower = '';
+    if (await this.saveStatus()) {
+      this.borrower = '';
+      this.dueDate = '';
+    }
   }
 
   private async returnItem(): Promise<void> {
+    if (this.busy || this.loadFailed) { return; }
     this.draft.lending = this.draft.lending.map((loan: LendingRecord) => {
       if (!loan.returnedAt) { loan.returnedAt = localDate(new Date()); }
       return loan;
@@ -226,14 +247,21 @@ export struct InventoryPage {
   }
 
   private async deleteItem(): Promise<void> {
-    const result = await this.getUIContext().getPromptAction().showDialog({
-      title: '删除物品', message: '删除后无法恢复该物品档案和借出记录。',
-      buttons: [{ text: '取消', color: '#66758A' }, { text: '删除', color: '#D74747' }]
-    });
-    if (result.index !== 1) { return; }
-    if (await this.persist(this.items.filter((item: InventoryItem) => item.id !== this.draft.id), '删除物品档案')) {
-      this.mode = 'list';
-    }
+    if (this.busy || this.loadFailed) { return; }
+    this.busy = true;
+    try {
+      let confirmed = false;
+      try {
+        confirmed = await LumiDialog.confirm(this.getUIContext(), '删除物品',
+          '删除后无法恢复该物品档案和借出记录。', '删除', '取消', true);
+      } catch { return; }
+      if (!confirmed) { return; }
+      this.busy = false;
+      if (await this.persist(this.items.filter((item: InventoryItem) => item.id !== this.draft.id), '删除物品档案')) {
+        if (this.category !== '全部' && !this.categories().includes(this.category)) { this.category = '全部'; }
+        this.mode = 'list';
+      }
+    } finally { this.busy = false; }
   }
 
   private duplicateItem(): void {
@@ -243,13 +271,29 @@ export struct InventoryPage {
   }
   private async shareItemToLexiNote(): Promise<void> {
     if (this.busy || !this.draft.name) { return; }
+    this.busy = true;
     try {
-      const md = EcosystemBridge.buildInventoryMarkdown(this.draft, this.warranty(this.draft));
-      await EcosystemBridge.shareMarkdownToLexiNote(this.context(), this.draft.name, md, 'inventory', '导出物品档案到知萤');
-      this.toast('物品双链档案已生成，可在分享面板选择「知萤」');
+      const assets: LumiSharedAsset[] = [];
+      const placeholders: string[] = [];
+      for (let i = 0; i < this.draft.attachments.length && assets.length < 3; i++) {
+        const att = this.draft.attachments[i];
+        if (!att.path || !/\.(png|jpe?g|webp|heic)$/i.test(att.name || att.path)) {
+          continue;
+        }
+        const asset = new LumiSharedAsset();
+        asset.placeholder = `lumikit-asset://item-photo-${assets.length}`;
+        asset.path = att.path;
+        asset.fileName = att.name || `${this.draft.name}_照片${assets.length + 1}.jpg`;
+        asset.mime = FileService.mime(asset.fileName);
+        assets.push(asset);
+        placeholders.push(asset.placeholder);
+      }
+      const md = EcosystemBridge.buildInventoryMarkdown(this.draft, this.warranty(this.draft), undefined, placeholders);
+      await EcosystemBridge.shareMarkdownToLexiNote(this.context(), this.draft.name, md, 'inventory', '导出物品档案到知萤', assets);
+      this.toast(assets.length > 0 ? '物品档案与照片已同步至知萤（保留你的手写批注）' : '物品档案已同步至知萤（保留你的手写批注）');
     } catch (error) {
-      this.toast((error as Error).message || '暂时无法打开系统分享面板');
-    }
+      this.toast((error as Error).message || '暂时无法同步至知萤');
+    } finally { this.busy = false; }
   }
   private async openItemNoteInLexiNote(): Promise<void> {
     if (!this.draft.name) { return; }
@@ -260,10 +304,15 @@ export struct InventoryPage {
     }
   }
   private async capturePhoto(): Promise<void> {
+    if (this.busy) { return; }
+    if (!canIUse('SystemCapability.Multimedia.Camera.Core')) {
+      this.toast('当前设备不支持系统相机拍照');
+      return;
+    }
     this.busy = true;
     try {
       const result = await cameraPicker.pick(this.context(), [cameraPicker.PickerMediaType.PHOTO], { cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK });
-      if (!result.resultUri) { return; }
+      if ((result.resultCode !== undefined && result.resultCode !== 0) || !result.resultUri) { return; }
       const files = await FileService.importUris(this.context(), [result.resultUri]);
       this.draft.attachments = this.draft.attachments.concat(files.map((file: WorkspaceFile): LocalAttachment =>
         ({ id: file.id, name: file.name, path: file.path, size: file.size })));
@@ -271,12 +320,17 @@ export struct InventoryPage {
     finally { this.busy = false; }
   }
   private async scanReceipt(useCamera: boolean): Promise<void> {
-    if (this.busy) { return; } this.busy = true;
+    if (this.busy) { return; }
+    if (useCamera && !canIUse('SystemCapability.Multimedia.Camera.Core')) {
+      this.message = '当前设备不支持系统相机拍照';
+      return;
+    }
+    this.busy = true;
     try {
       let files: WorkspaceFile[] = [];
       if (useCamera) {
         const result = await cameraPicker.pick(this.context(), [cameraPicker.PickerMediaType.PHOTO], { cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK });
-        if (!result.resultUri) { return; }
+        if ((result.resultCode !== undefined && result.resultCode !== 0) || !result.resultUri) { return; }
         files = await FileService.importUris(this.context(), [result.resultUri]);
       } else { files = await FileService.pickFiles(this.context(), ['购买凭证图片|.png,.jpg,.jpeg,.webp,.heic'], 1); }
       if (!files.length) { return; }
@@ -312,16 +366,31 @@ export struct InventoryPage {
       if (useCalendar) { await InventoryReminders.enableCalendar(this.context(), this.items); }
       else { await InventoryReminders.enable(this.context(), this.items); }
       this.calendarReminders = await StorageService.getSetting('inventoryReminderBackend', 'agent') === 'calendar';
+      this.remindersEnabled = true;
       this.reminderWarning = '';
       const count = inventoryReminderPlans(this.items, Date.now()).length;
       this.toast(count ? count.toString() + ' 个到期提醒已预约，按设置日期上午 9 点提醒' : '暂无可预约的未来提醒，请先填写保修提醒或预计归还日期');
     } catch (error) {
       this.reminderWarning = useCalendar || this.calendarReminders ? '日历提醒未更新：' + (error as Error).message :
-        '当前设备暂不能预约应用通知，可选择系统日历提醒。';
+        ((error as Error).message || '当前设备暂不能预约应用通知，可选择系统日历提醒。');
+    } finally { this.busy = false; }
+  }
+
+  private async disableReminders(): Promise<void> {
+    if (this.busy) { return; }
+    this.busy = true;
+    try {
+      await InventoryReminders.disable(this.context(), this.items);
+      this.remindersEnabled = false;
+      this.reminderWarning = '';
+      this.toast('已关闭到期提醒');
+    } catch (error) {
+      this.reminderWarning = (error as Error).message || '关闭到期提醒未完成';
     } finally { this.busy = false; }
   }
 
   private async attach(): Promise<void> {
+    if (this.busy) { return; }
     this.busy = true;
     try {
       const attachments = await InventoryFiles.attach(this.context());
@@ -360,7 +429,7 @@ export struct InventoryPage {
   private itemCard(item: InventoryItem) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 14 }) {
-        Text(item.name.substring(0, 1)).fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('app.color.brand'))
+        Text(Array.from(item.name.trim())[0] || '物').fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('app.color.brand'))
           .width(52).height(56).textAlign(TextAlign.Center).backgroundColor($r('app.color.brand_soft')).borderRadius(16)
         Column({ space: 7 }) {
           Text(item.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary')).maxLines(1)
@@ -394,7 +463,7 @@ export struct InventoryPage {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.padding(22).width('100%').backgroundColor($r('app.color.surface')).borderRadius(24)
       Button('＋ 新建物品').id('inventory-create').height(46).width('100%').fontSize(14)
-        .backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).onClick(() => this.createItem())
+        .backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy && !this.loadFailed).onClick(() => this.createItem())
       Search({ value: this.query, placeholder: '搜索名称、品牌、型号或备注' }).id('inventory-search').height(48)
         .backgroundColor($r('app.color.surface')).onChange((value: string) => { this.query = value; })
       Row({ space: 8 }) {
@@ -403,7 +472,7 @@ export struct InventoryPage {
             .backgroundColor(this.status === status ? $r('app.color.brand') : $r('app.color.surface'))
             .fontColor(this.status === status ? $r('app.color.inverse_text') : $r('app.color.text_secondary'))
             .onClick(() => { this.status = status; })
-        })
+        }, (status: string): string => status)
       }.width('100%')
       Scroll() {
         Row({ space: 8 }) {
@@ -412,7 +481,7 @@ export struct InventoryPage {
               .backgroundColor(this.category === category ? $r('app.color.brand_soft') : $r('app.color.surface'))
               .fontColor(this.category === category ? $r('app.color.brand') : $r('app.color.text_secondary'))
               .onClick(() => { this.category = category; })
-          })
+          }, (category: string): string => category)
         }
       }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
       if (!this.ready) {
@@ -475,7 +544,7 @@ export struct InventoryPage {
       this.attachmentSection(true)
       if (this.message) { Text(this.message).fontSize(13).fontColor($r('app.color.error')).width('100%') }
       Button(this.busy ? '正在保存…' : '保存物品').id('inventory-save').height(50).width('100%').backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text'))
-        .enabled(!this.busy).onClick(() => this.save())
+        .enabled(!this.busy && !this.loadFailed).onClick(() => this.save())
     }
   }
 
@@ -550,6 +619,10 @@ export struct InventoryPage {
         Button('使用系统日历提醒').id('inventory-calendar-reminders').width('100%').enabled(!this.busy)
           .onClick(() => this.enableReminders(true))
       }
+      if (this.remindersEnabled) {
+        Button('关闭到期提醒').id('inventory-disable-reminders').width('100%').backgroundColor($r('app.color.surface'))
+          .fontColor($r('app.color.text_secondary')).enabled(!this.busy).onClick(() => this.disableReminders())
+      }
       Text(this.calendarReminders ? '到期提醒已使用本机「集萤到期提醒」日历；点击通知打开系统日历。修改日期、归还或归档后会同步更新。' :
         '应用通知不可用时，可授权系统日历预约提醒；日历通知会打开系统日历。')
         .fontSize(11).fontColor($r('app.color.text_secondary')).width('100%')
@@ -559,14 +632,14 @@ export struct InventoryPage {
         if (this.currentLoan(this.draft)) {
           Text(`借给 ${this.currentLoan(this.draft)?.borrower} · ${this.currentLoan(this.draft)?.lentAt} · 预计归还 ${this.currentLoan(this.draft)?.dueDate || '未设置'}`)
             .fontSize(14).fontColor($r('app.color.brand'))
-          Button('确认已归还').id('inventory-return').height(42).width('100%').backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy)
+          Button('确认已归还').id('inventory-return').height(42).width('100%').backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy && !this.loadFailed)
             .onClick(() => this.returnItem())
         } else if (!this.draft.archived) {
           TextInput({ text: this.borrower, placeholder: '填写借用人' }).id('inventory-borrower').height(46).backgroundColor($r('app.color.soft_surface'))
             .onChange((value: string) => { this.borrower = value; })
           this.field('预计归还日期', this.dueDate, 'YYYY-MM-DD，留空不提醒', (value: string) => { this.dueDate = value; })
           Button('记录借出').id('inventory-lend').height(42).width('100%').fontColor($r('app.color.brand')).backgroundColor($r('app.color.brand_soft'))
-            .enabled(!this.busy).onClick(() => this.lend())
+            .enabled(!this.busy && !this.loadFailed).onClick(() => this.lend())
         }
         ForEach(this.draft.lending.filter((loan: LendingRecord) => loan.returnedAt.length > 0), (loan: LendingRecord) => {
           Text(`${loan.borrower} · ${loan.lentAt} 借出 / ${loan.returnedAt} 归还`)
@@ -578,10 +651,10 @@ export struct InventoryPage {
       }.padding(20).width('100%').backgroundColor($r('app.color.surface')).borderRadius(22).alignItems(HorizontalAlign.Start)
       Row({ space: 12 }) {
         Button(this.draft.archived ? '恢复在用' : '归档物品').id('inventory-archive').height(46).layoutWeight(1)
-          .backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).enabled(!this.busy)
+          .backgroundColor($r('app.color.surface')).fontColor($r('app.color.brand')).enabled(!this.busy && !this.loadFailed)
           .onClick(() => { this.draft.archived = !this.draft.archived; this.saveStatus(); })
         Button('删除物品').id('inventory-delete').height(46).layoutWeight(1).backgroundColor($r('app.color.surface'))
-          .fontColor($r('app.color.error')).enabled(!this.busy).onClick(() => this.deleteItem())
+          .fontColor($r('app.color.error')).enabled(!this.busy && !this.loadFailed).onClick(() => this.deleteItem())
       }.width('100%')
     }
   }

@@ -10,14 +10,15 @@ import argparse
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = os.environ.get('LUMI_NODE_BIN', '/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node')
-CLI = os.environ.get('LUMI_DEVECO_CLI', '/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js')
-HDC = os.environ.get('LUMI_HDC', '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc')
+NODE = os.environ.get('LUMI_NODE_BIN') or shutil.which('node') or '/Applications/DevEco-Studio.app/Contents/tools/node/bin/node'
+CLI = os.environ.get('LUMI_DEVECO_CLI') or shutil.which('devecocli') or 'devecocli'
+HDC = os.environ.get('LUMI_HDC_BIN') or os.environ.get('LUMI_HDC') or shutil.which('hdc') or '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 # ASCII fixture avoids the observed CLI text-injection issue with Chinese input.
 # The separate built-in-sample check still covers the app's native Chinese data.
 QA_CSV = ('Faculty,Month,Amount\nDesign,Jan,128\nComputing,Jan,256\nDesign,Feb,198\n'
@@ -46,7 +47,8 @@ class AnalyticsCheck:
         self.scroll_bounds = None
 
     def cmd(self, *parts, timeout=25):
-        result = subprocess.run([NODE, CLI, *parts, '--device', self.device], cwd=ROOT,
+        args_cmd = [CLI, *parts, '--device', self.device] if os.path.basename(CLI) == 'devecocli' else [NODE, CLI, *parts, '--device', self.device]
+        result = subprocess.run(args_cmd, cwd=ROOT,
                                 text=True, capture_output=True, timeout=timeout)
         if result.returncode:
             raise RuntimeError((result.stdout + result.stderr)[-2000:])

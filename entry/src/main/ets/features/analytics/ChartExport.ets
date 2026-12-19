@@ -19,7 +19,8 @@ export class ChartExport {
     canvas.fillStyle = '#FFFFFF'; canvas.fillRect(0, 0, 1200, 900);
     canvas.fillStyle = '#1D2D43'; canvas.font = 'bold 36px sans-serif'; canvas.fillText(title.slice(0, 30), 60, 72);
     canvas.font = '22px sans-serif'; canvas.fillStyle = '#64748B'; canvas.fillText('按 ' + field + ' 分组 · ' + metric, 60, 120);
-    const max = Math.max(1, ...values.map((value: number) => Math.abs(value)));
+    const rawMax = Math.max(0, ...values.map((value: number) => Math.abs(value)));
+    const max = rawMax > 0 ? rawMax : 1;
     canvas.font = '20px sans-serif';
     if (chartType === 3) {
       let angle = -Math.PI / 2; const total = values.reduce((sum: number, value: number) => sum + value, 0);
@@ -28,7 +29,7 @@ export class ChartExport {
         canvas.beginPath(); canvas.moveTo(430, 405); canvas.arc(430, 405, 210, angle, next); canvas.closePath(); canvas.fillStyle = colors[i]; canvas.fill(); angle = next;
       }
     } else if (chartType === 0) {
-      const negative = values.some((value: number) => value < 0); const origin = negative ? 470 : 240; const scale = negative ? 300 : 530;
+      const negative = values.some((value: number) => value < 0); const origin = negative ? 530 : 280; const scale = negative ? 240 : 490;
       for (let i = 0; i < data.length; i++) {
         const y = 190 + i * 55; canvas.fillStyle = '#3A4B68'; canvas.fillText((data[i].label || '（空值）').slice(0, 10), 60, y + 23);
         const length = values[i] / max * scale; canvas.fillStyle = colors[i]; canvas.fillRect(Math.min(origin, origin + length), y, Math.max(1, Math.abs(length)), 30);
@@ -65,13 +66,22 @@ export class ChartExport {
     uiContext.runScopedTask(() => { rendered = ChartExport.render(title, field, metric, groups, chartType, summed); });
     if (!rendered) { throw new Error('图表生成失败，请重新打开页面后重试'); }
     const pixel = rendered;
-    const packer = image.createImagePacker();
-    const name = FileService.cleanName(title) + '_图表.png'; const path = FileService.outputPath(ctx, name);
+    let packer: image.ImagePacker | undefined = undefined;
+    let outputPath = '';
     try {
+      const name = FileService.cleanName(title) + '_图表.png'; const path = FileService.outputPath(ctx, name);
+      packer = image.createImagePacker();
       const bytes = await packer.packToData(pixel, { format: 'image/png', quality: 100 });
       const output = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      outputPath = path;
       try { await fs.write(output.fd, bytes); } finally { await fs.close(output); }
       await FileService.register(ctx, path, name); return path;
-    } finally { await pixel.release(); await packer.release(); }
+    } catch (error) {
+      if (outputPath) { try { fs.unlinkSync(outputPath); } catch (_) {} }
+      throw new Error((error as Error).message || '图表导出失败');
+    } finally {
+      try { await pixel.release(); } catch (_) {}
+      if (packer) { try { await packer.release(); } catch (_) {} }
+    }
   }
 }

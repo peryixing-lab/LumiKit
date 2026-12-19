@@ -24,9 +24,15 @@
         "description": "$string:EntryAbility_desc",
         "icon": "$media:lumi_app_icon",
         "label": "$string:EntryAbility_label",
-        "startWindowIcon": "$media:lumi_app_icon",
+        "startWindowIcon": "$media:lumi_start_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.ability.shortcuts",
+            "resource": "$profile:shortcuts_config"
+          }
+        ],
         "skills": [
           {
             "actions": ["ohos.want.action.sendData"],
@@ -73,6 +79,20 @@
             "resource": "$profile:backup_config"
           }
         ],
+      },
+      {
+        "name": "EntryFormAbility",
+        "srcEntry": "./ets/entryformability/EntryFormAbility.ets",
+        "label": "$string:widget_display_name",
+        "description": "$string:widget_desc",
+        "type": "form",
+        "exported": false,
+        "metadata": [
+          {
+            "name": "ohos.extension.form",
+            "resource": "$profile:form_config"
+          }
+        ]
       }
     ]
   }

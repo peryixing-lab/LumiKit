@@ -11,15 +11,55 @@ export class FormPrintLine {
 
 export type FormTextMeasure = (text: string, size: number, bold: boolean) => number;
 
-/** Wrap by measured font width, retaining explicit paragraph breaks and Unicode code points. */
+function graphemeClusters(paragraph: string): string[] {
+  const points = Array.from(paragraph);
+  const clusters: string[] = [];
+  let index = 0;
+  while (index < points.length) {
+    let cluster = points[index++];
+    const firstCp = cluster.codePointAt(0) || 0;
+    if (firstCp >= 0x1F1E6 && firstCp <= 0x1F1FF && index < points.length) {
+      const secondCp = points[index].codePointAt(0) || 0;
+      if (secondCp >= 0x1F1E6 && secondCp <= 0x1F1FF) {
+        cluster += points[index++];
+      }
+    }
+    while (index < points.length) {
+      const next = points[index];
+      const nextCp = next.codePointAt(0) || 0;
+      if (nextCp === 0x200D) {
+        cluster += next;
+        index++;
+        if (index < points.length) {
+          cluster += points[index++];
+        }
+        continue;
+      }
+      if (nextCp === 0xFE0E || nextCp === 0xFE0F || (nextCp >= 0xE0100 && nextCp <= 0xE01EF) ||
+        (nextCp >= 0x1F3FB && nextCp <= 0x1F3FF) || nextCp === 0x20E3 ||
+        (nextCp >= 0x0300 && nextCp <= 0x036F) || (nextCp >= 0x1AB0 && nextCp <= 0x1AFF) ||
+        (nextCp >= 0x1DC0 && nextCp <= 0x1DFF) || (nextCp >= 0x20D0 && nextCp <= 0x20FF) ||
+        (nextCp >= 0xFE20 && nextCp <= 0xFE2F)) {
+        cluster += next;
+        index++;
+        continue;
+      }
+      break;
+    }
+    clusters.push(cluster);
+  }
+  return clusters;
+}
+
+/** Wrap by measured font width, retaining explicit paragraph breaks and grapheme clusters. */
 export function wrapPrintText(text: string, width: number, size: number, bold: boolean,
   measure: FormTextMeasure): string[] {
   const result: string[] = [];
   text.replace(/\r\n?/g, '\n').split('\n').forEach((paragraph: string) => {
     let line = '';
-    for (const character of paragraph) {
-      if (line && measure(line + character, size, bold) > width) { result.push(line); line = ''; }
-      line += character;
+    for (const cluster of graphemeClusters(paragraph)) {
+      if (line && measure(line + cluster, size, bold) > width) { result.push(line); line = ''; }
+      line += cluster;
     }
     result.push(line);
   });

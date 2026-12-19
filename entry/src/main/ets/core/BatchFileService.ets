@@ -75,16 +75,24 @@ export class BatchFileService {
     let handedOff = false;
     try {
       for (let index = 0; index < checked.length; index++) { await fs.copyFile(checked[index].path, temporary + '/' + names[index]); }
-      const data = new systemShare.SharedData({ utd: 'general.file', uri: fileUri.getUriFromPath(temporary + '/' + names[0]), title: names[0] });
+      const data = new systemShare.SharedData({
+        utd: FileService.resolveShareUtd(names[0]),
+        uri: fileUri.getUriFromPath(temporary + '/' + names[0]),
+        title: names[0]
+      });
       for (let index = 1; index < checked.length; index++) {
-        data.addRecord({ utd: 'general.file', uri: fileUri.getUriFromPath(temporary + '/' + names[index]), title: names[index] });
+        data.addRecord({
+          utd: FileService.resolveShareUtd(names[index]),
+          uri: fileUri.getUriFromPath(temporary + '/' + names[index]),
+          title: names[index]
+        });
       }
       // Receivers can read URIs after show() settles. Keep handed-off copies in cache
       // until the user clears temporary files; deleting here could break a delivery.
-      handedOff = true;
       await new systemShare.ShareController(data).show(ctx, {
         previewMode: systemShare.SharePreviewMode.DEFAULT, selectionMode: systemShare.SelectionMode.BATCH
       });
+      handedOff = true;
     } finally {
       if (!handedOff && fs.accessSync(temporary)) { try { await fs.rmdir(temporary); } catch (_) {} }
     }
@@ -111,7 +119,8 @@ export class BatchFileService {
     const checked = await BatchFileService.checked(ctx, files);
     const names = batchFileNames(checked);
     const temporary = ctx.cacheDir + '/lumi_archive_' + Date.now().toString() + '_' + (++BatchFileService.sequence).toString();
-    const outputName = FileService.cleanName((name.trim() || '文件合集').replace(/\.zip$/i, '')).slice(0, 110) + '.zip';
+    const baseStem = (name.trim() || '文件合集').replace(/\.zip$/i, '');
+    const outputName = FileService.cleanName(baseStem + '.zip');
     const output = FileService.outputPath(ctx, outputName);
     fs.mkdirSync(temporary);
     let registered = false;
@@ -131,27 +140,10 @@ export class BatchFileService {
 
   static async organize(ctx: common.UIAbilityContext, files: WorkspaceFile[], kind: string, tags: string[] = [], collectionId: string = ''): Promise<LumiBatchOutcome> {
     if (!files.length || files.length > BatchFileService.MAX_FILES) { throw new Error('请选择 1–100 个文件'); }
+    const result = await FileService.organizeBatch(ctx, files, kind, tags, collectionId);
     const outcome = new LumiBatchOutcome();
-    for (const selected of files) {
-      try {
-        const current = (await FileService.list(ctx, true)).find((file: WorkspaceFile): boolean => file.path === selected.path);
-        if (!current) { throw new Error('文件已移除'); }
-        if (kind === 'trash') { await FileService.setTrash(ctx, current, true); }
-        else if (kind === 'restore') { await FileService.setTrash(ctx, current, false); }
-        else if (kind === 'tags' || kind === 'collection') {
-          if (current.trashedAt) { throw new Error('请先恢复文件'); }
-          if (kind === 'tags') {
-            const merged = (current.tags || []).concat(tags).map((tag: string): string => tag.trim().slice(0, 24))
-              .filter((tag: string, index: number, all: string[]): boolean => !!tag && all.indexOf(tag) === index);
-            if (merged.length > 10) { throw new Error('添加后超过每个文件 10 个标签的上限，请先整理现有标签'); }
-            current.tags = merged;
-          }
-          else { current.collectionId = collectionId; }
-          await FileService.updateDetails(ctx, current);
-        } else { throw new Error('不支持的批量操作'); }
-        outcome.succeeded.push(current.path);
-      } catch (error) { outcome.failed.push({ name: selected.name, reason: (error as Error).message || '操作未完成' }); }
-    }
+    outcome.succeeded = result.succeeded;
+    outcome.failed = result.failed.map((failure): LumiBatchFailure => ({ name: failure.name, reason: failure.reason }));
     return outcome;
   }
 }

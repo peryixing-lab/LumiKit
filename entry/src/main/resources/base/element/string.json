@@ -15,6 +15,30 @@
     {
       "name": "calendar_reminder_reason",
       "value": "用于在本机日历中创建和更新保修、借出到期提醒，仅管理集萤创建的日程。"
+    },
+    {
+      "name": "shortcut_doc_scan",
+      "value": "文档扫描"
+    },
+    {
+      "name": "shortcut_image_compress",
+      "value": "图片压缩"
+    },
+    {
+      "name": "shortcut_material_packs",
+      "value": "材料包"
+    },
+    {
+      "name": "shortcut_pdf_protect",
+      "value": "PDF 水印加密"
+    },
+    {
+      "name": "widget_display_name",
+      "value": "集萤工作台"
+    },
+    {
+      "name": "widget_desc",
+      "value": "快捷进入文档扫描、材料包、PDF 水印加密与图片压缩，查看待办概览。"
     }
   ]
 }

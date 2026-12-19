@@ -39,6 +39,16 @@
       "name": "workflow",
       "pageSourceFile": "src/main/ets/features/workbench/FlowPage.ets",
       "buildFunction": "lumiFlowBuilder"
+    },
+    {
+      "name": "doc-scan",
+      "pageSourceFile": "src/main/ets/features/scanner/DocumentScanPage.ets",
+      "buildFunction": "lumiDocScanBuilder"
+    },
+    {
+      "name": "pdf-protect",
+      "pageSourceFile": "src/main/ets/features/files/PdfProtectPage.ets",
+      "buildFunction": "pdfProtectBuilder"
     }
   ]
 }

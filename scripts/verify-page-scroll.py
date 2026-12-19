@@ -1,13 +1,14 @@
-import subprocess,json,time
+import os,shutil,subprocess,json,time
 from pathlib import Path
-NODE="/Users/thousandmiles/.nvm/versions/node/v22.23.2/bin/node"
-CLI="/Users/thousandmiles/.nvm/versions/node/v22.23.2/lib/node_modules/@deveco/deveco-code/node_modules/@deveco/deveco-cli/cli.js"
-HDC="/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
+NODE=os.environ.get("LUMI_NODE_BIN") or shutil.which("node") or "/Applications/DevEco-Studio.app/Contents/tools/node/bin/node"
+CLI=os.environ.get("LUMI_DEVECO_CLI") or shutil.which("devecocli") or "devecocli"
+HDC=os.environ.get("LUMI_HDC_BIN") or shutil.which("hdc") or "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
 DEVICE="127.0.0.1:5555"
 OUT=Path("docs/validation/scroll-fix");OUT.mkdir(parents=True,exist_ok=True)
 results=[]
 def cmd(*p):
- r=subprocess.run([NODE,CLI,*p,"--device",DEVICE],capture_output=True,text=True,timeout=25)
+ args_cmd=[CLI,*p,"--device",DEVICE] if os.path.basename(CLI)=="devecocli" else [NODE,CLI,*p,"--device",DEVICE]
+ r=subprocess.run(args_cmd,capture_output=True,text=True,timeout=25)
  if r.returncode:raise RuntimeError(r.stderr+r.stdout)
  return r.stdout
 def flat(n):return [x for v in n for x in flat(v)] if isinstance(n,list) else [n]+[x for v in n.get("children",[]) for x in flat(v)]

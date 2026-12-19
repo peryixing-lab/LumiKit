@@ -14,3 +14,5 @@ LUMI_NODE_BIN="${LUMI_NODE_BIN:-/Applications/DevEco-Studio.app/Contents/tools/n
 "$LUMI_NODE_BIN" scripts/test-material-packs.cjs
 "$LUMI_NODE_BIN" scripts/test-batch-files.cjs
 "$LUMI_NODE_BIN" scripts/test-release13.cjs
+"$LUMI_NODE_BIN" scripts/test-usability-features.cjs
+"$LUMI_NODE_BIN" scripts/test-ecosystem-v2.cjs

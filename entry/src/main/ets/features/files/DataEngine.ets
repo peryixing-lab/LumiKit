@@ -70,23 +70,35 @@ export class DataEngine {
   }
 
   static fromJSON(text: string): DataTable {
-    if (text.length > 4 * 1024 * 1024) { throw new Error('JSON 文本上限为 4 MB'); }
-    const input = JSON.parse(text) as Record<string, FlatValue>[];
+    const cleaned = text.replace(/^\uFEFF/, '');
+    if (cleaned.length > 4 * 1024 * 1024) { throw new Error('JSON 文本上限为 4 MB'); }
+    const input = JSON.parse(cleaned) as Record<string, FlatValue>[];
     if (!Array.isArray(input) || input.length === 0 || input.length > DataEngine.MAX_ROWS) {
       throw new Error('JSON 必须为 1 至 20,000 条扁平对象组成的数组');
     }
     const headers: string[] = [];
+    const headerSet = new Set<string>();
     input.forEach((record: Record<string, FlatValue>) => {
       if (record === null || typeof record !== 'object' || Array.isArray(record)) { throw new Error('每一条记录必须是对象'); }
-      Object.keys(record).forEach((key: string) => { if (!headers.includes(key)) { headers.push(key); } });
+      Object.keys(record).forEach((key: string) => {
+        if (!headerSet.has(key)) {
+          if (headerSet.size >= 100) { throw new Error('JSON 对象需要 1 至 100 个字段'); }
+          headerSet.add(key);
+          headers.push(key);
+        }
+      });
     });
-    if (headers.length === 0 || headers.length > 100) { throw new Error('JSON 对象需要 1 至 100 个字段'); }
-    const rows = input.map((record: Record<string, FlatValue>) => headers.map((key: string) => {
-      const value = record[key];
-      if (value === null || value === undefined) { return ''; }
-      if (typeof value === 'object') { throw new Error('不支持嵌套对象或数组，请先将 JSON 展平'); }
-      return String(value);
-    }));
+    if (headers.length === 0) { throw new Error('JSON 对象需要 1 至 100 个字段'); }
+    const rows = input.map((record: Record<string, FlatValue>) => {
+      const ownKeys = new Set<string>(Object.keys(record));
+      return headers.map((key: string) => {
+        if (!ownKeys.has(key)) { return ''; }
+        const value = record[key];
+        if (value === null || value === undefined) { return ''; }
+        if (typeof value === 'object') { throw new Error('不支持嵌套对象或数组，请先将 JSON 展平'); }
+        return String(value);
+      });
+    });
     return { headers: headers, rows: rows };
   }
 

@@ -36,12 +36,13 @@ export struct LumiBackHeader {
           .id('tool-tutorial').height(44).constraintSize({ minWidth: 80 }).fontSize(12)
           .fontWeight(FontWeight.Medium).fontColor($r('app.color.brand'))
           .backgroundColor(this.immersiveSupported ? Color.Transparent : $r('app.color.brand_soft')).borderRadius(14)
-          .systemMaterial(this.immersiveSupported ? this.backMaterial : undefined)
           .padding({ left: 12, right: 12 })
+          .systemMaterial(this.immersiveSupported ? this.backMaterial : undefined)
           .enabled(this.tutorialEnabled)
           .accessibilityText('查看当前工具使用教程').onClick(() => { this.onTutorial(); })
       }
     }.id('secondary-title').width('100%').height('100%').padding({ left: 16, right: 22 })
+      .clip(false)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
   }
 }

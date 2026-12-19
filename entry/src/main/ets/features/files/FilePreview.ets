@@ -5,8 +5,8 @@ import { FileService } from '../../core/FileService';
 /** Each preview owns its controller so another result cannot replace its document. */
 @Component
 export struct FilePreview {
-  @Prop filePath: string = '';
-  @Prop password: string = '';
+  @Prop @Watch('handlePropsChanged') filePath: string = '';
+  @Prop @Watch('handlePropsChanged') password: string = '';
   @State private previewLoading: boolean = false;
   @State private previewError: string = '';
   @State private imageAttempt: number = 0;
@@ -14,10 +14,28 @@ export struct FilePreview {
   private disposed: boolean = false;
   private documentLoading: boolean = false;
   private documentLoaded: boolean = false;
+  private pendingReload: boolean = false;
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.reloadPreview();
+  }
+
+  private handlePropsChanged(): void {
+    if (this.disposed) { return; }
+    if (this.documentLoading) {
+      this.pendingReload = true;
+      return;
+    }
+    this.releasePDF();
+    this.reloadPreview();
+  }
+
+  private reloadPreview(): void {
+    this.pendingReload = false;
+    this.previewError = '';
     if (!this.filePath) {
+      this.previewLoading = false;
       this.previewError = '未找到可预览的文件，请重新选择文件。';
       return;
     }
@@ -25,6 +43,7 @@ export struct FilePreview {
       this.loadPDF();
     } else {
       this.previewLoading = true;
+      this.imageAttempt++;
     }
   }
 
@@ -77,13 +96,15 @@ export struct FilePreview {
       this.previewError = '当前设备不支持 PDF 预览，请使用支持 PDF Kit 的设备。';
       return;
     }
+    const loadPath = this.filePath;
+    const loadPassword = this.password;
     this.documentLoading = true;
     this.previewLoading = true;
     this.previewError = '';
     let releaseAfterLoad: boolean = false;
     try {
-      const result = await this.getController().loadDocument(this.filePath, this.password);
-      if (this.disposed) {
+      const result = await this.getController().loadDocument(loadPath, loadPassword);
+      if (this.disposed || this.pendingReload || this.filePath !== loadPath || this.password !== loadPassword) {
         releaseAfterLoad = true;
       } else if (result !== pdfService.ParseResult.PARSE_SUCCESS) {
         releaseAfterLoad = true;
@@ -93,7 +114,7 @@ export struct FilePreview {
       }
     } catch {
       releaseAfterLoad = true;
-      if (!this.disposed) {
+      if (!this.disposed && !this.pendingReload) {
         this.previewError = 'PDF 预览失败，请检查文件或密码后重试。';
       }
     } finally {
@@ -101,7 +122,9 @@ export struct FilePreview {
       if (this.disposed || releaseAfterLoad) {
         this.releasePDF();
       }
-      if (!this.disposed) {
+      if (!this.disposed && this.pendingReload) {
+        this.reloadPreview();
+      } else if (!this.disposed) {
         this.previewLoading = false;
       }
     }

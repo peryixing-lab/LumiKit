@@ -3,6 +3,7 @@ import { LumiBackHeader } from '../../components/LumiBackHeader';
 import { LumiHelpNavigation } from '../help/HelpNavigation';
 import { common } from '@kit.AbilityKit';
 import { curves, LengthMetrics } from '@kit.ArkUI';
+import { LumiDialog } from '../../core/LumiDialog';
 import { StorageService, BackupDocument } from '../../core/StorageService';
 import { FileService } from '../../core/FileService';
 import { InventoryFiles } from '../inventory/InventoryFiles';
@@ -34,6 +35,7 @@ export struct FormsPage {
   @State private message: string = '';
   @State private busy: boolean = false;
   @State private ready: boolean = false;
+  @State private loadFailed: boolean = false;
   @State private savedDraft: LumiFormDraft | undefined = undefined;
   private draftTimer: number = -1;
   private dragFieldId: string = '';
@@ -64,7 +66,14 @@ export struct FormsPage {
 
   private toast(message: string): void { this.getUIContext().getPromptAction().showToast({ message: message }); }
 
+  private resetDraftInputs(): void {
+    this.answers = [];
+    this.field = new FormField();
+    this.optionsText = '';
+  }
+
   private async load(): Promise<void> {
+    this.loadFailed = false;
     try {
       const forms = JSON.parse(await StorageService.getValue('forms.schemas', '[]')) as LocalForm[];
       const responses = JSON.parse(await StorageService.getValue('forms.responses', '[]')) as FormResponse[];
@@ -73,11 +82,16 @@ export struct FormsPage {
       }
       this.forms = forms;
       this.responses = responses;
-      const saved = JSON.parse(await StorageService.getValue('forms.autodraft', 'null')) as LumiFormDraft;
-      this.savedDraft = saved && validFormDraft(saved) ? saved : undefined;
+      try {
+        const saved = JSON.parse(await StorageService.getValue('forms.autodraft', 'null')) as LumiFormDraft;
+        this.savedDraft = saved && validFormDraft(saved) ? saved : undefined;
+      } catch (_) { this.savedDraft = undefined; }
       const selected = forms.find((form: LocalForm) => form.id === this.recordId);
       if (selected) { this.open(selected); }
-    } catch (error) { this.message = '本地表单暂时无法读取，请返回后重试。'; }
+    } catch (error) {
+      this.loadFailed = true;
+      this.message = '本地表单暂时无法读取，请返回后重试。';
+    }
     this.ready = true;
   }
 
@@ -96,7 +110,7 @@ export struct FormsPage {
     this.savedDraft = JSON.parse(JSON.stringify(saved)) as LumiFormDraft;
   }
   private resumeDraft(): void {
-    if (!this.savedDraft) { return; }
+    if (this.loadFailed || !this.savedDraft) { return; }
     const saved = JSON.parse(JSON.stringify(this.savedDraft)) as LumiFormDraft;
     this.draft = saved.schema; this.answers = saved.answers; this.field = saved.field; this.optionsText = saved.optionsText;
     this.mode = saved.mode; this.message = '';
@@ -104,13 +118,20 @@ export struct FormsPage {
   private async discardDraft(): Promise<void> {
     await StorageService.setValue('forms.autodraft', 'null'); this.savedDraft = undefined;
   }
-  private useTemplate(kind: number): void { this.draft = formTemplate(kind); this.mode = 'edit'; this.scheduleDraft(); }
-  private duplicateForm(): void { this.draft = copyForm(this.draft); this.mode = 'edit'; this.scheduleDraft(); }
+  private useTemplate(kind: number): void {
+    if (this.loadFailed) { this.toast('本地表单未就绪，请返回后重试'); return; }
+    this.resetDraftInputs(); this.draft = formTemplate(kind); this.mode = 'edit'; this.scheduleDraft();
+  }
+  private duplicateForm(): void {
+    if (this.loadFailed) { this.toast('本地表单未就绪，请返回后重试'); return; }
+    this.resetDraftInputs(); this.draft = copyForm(this.draft); this.mode = 'edit'; this.scheduleDraft();
+  }
   private dropField(id: string): void {
     const from = this.draft.fields.findIndex((entry: FormField) => entry.id === this.dragFieldId);
     const to = this.draft.fields.findIndex((entry: FormField) => entry.id === id);
+    this.dragFieldId = '';
     if (from < 0 || to < 0 || from === to) { return; }
-    this.moveField(from, to - from); this.dragFieldId = '';
+    this.moveField(from, to - from);
   }
 
   private visibleForms(): LocalForm[] {
@@ -123,12 +144,15 @@ export struct FormsPage {
   }
 
   private open(form: LocalForm): void {
+    this.resetDraftInputs();
     this.draft = JSON.parse(JSON.stringify(form)) as LocalForm;
     this.message = '';
     this.mode = 'edit';
   }
 
   private createForm(): void {
+    if (this.loadFailed) { this.toast('本地表单未就绪，请返回后重试'); return; }
+    this.resetDraftInputs();
     this.draft = new LocalForm();
     this.draft.id = newLocalId('form');
     this.draft.createdAt = Date.now();
@@ -137,6 +161,7 @@ export struct FormsPage {
   }
 
   private async saveSchema(showToast: boolean = true): Promise<boolean> {
+    if (this.busy || this.loadFailed) { return false; }
     if (!this.draft.title.trim()) { this.message = '请填写表单标题'; return false; }
     this.busy = true;
     this.draft.title = this.draft.title.trim();
@@ -145,6 +170,8 @@ export struct FormsPage {
     try {
       await StorageService.setValue('forms.schemas', JSON.stringify(next));
       this.forms = JSON.parse(JSON.stringify(next)) as LocalForm[];
+      if (this.draftTimer >= 0) { clearTimeout(this.draftTimer); this.draftTimer = -1; }
+      try { await this.discardDraft(); } catch (_) {}
       this.message = '';
       if (showToast) { this.toast('表单已保存'); }
       try { await StorageService.addHistory('forms', '保存本地表单', `${this.draft.fields.length} 个字段`); } catch (error) {}
@@ -163,16 +190,21 @@ export struct FormsPage {
 
   private saveField(): void {
     if (!this.field.label.trim()) { this.message = '请填写字段名称'; return; }
-    const options = this.optionsText.split('\n').map((value: string) => value.trim()).filter((value: string) => value.length > 0);
-    if (['radio', 'checkbox', 'select'].includes(this.field.type)) {
+    const index = this.draft.fields.findIndex((entry: FormField) => entry.id === this.field.id);
+    if (index < 0 && this.draft.fields.length >= 150) { this.message = '最多添加 150 个字段'; return; }
+    const isChoice = ['radio', 'checkbox', 'select'].includes(this.field.type);
+    const options = isChoice ? this.optionsText.split('\n').map((value: string) => value.trim()).filter((value: string) => value.length > 0) : [];
+    if (isChoice) {
       if (options.length < 2) { this.message = '选择类型至少需要两个选项，每行填写一个'; return; }
-      if (options.some((value: string, index: number) => options.indexOf(value) !== index || value.includes('|'))) {
+      if (options.some((value: string, idx: number) => options.indexOf(value) !== idx || value.includes('|'))) {
         this.message = '选项不可重复，也不能包含竖线 |'; return;
       }
+    } else {
+      this.optionsText = '';
     }
     this.field.options = options;
     this.field.label = this.field.label.trim();
-    const defaultValue = this.field.defaultValue;
+    const defaultValue = this.field.defaultValue.trim();
     if (defaultValue && this.field.type === 'date' && !isValidDate(defaultValue)) {
       this.message = '日期默认值请使用 YYYY-MM-DD'; return;
     }
@@ -185,10 +217,17 @@ export struct FormsPage {
     if (defaultValue && ['radio', 'select'].includes(this.field.type) && !options.includes(defaultValue)) {
       this.message = '默认值需要与一个选项完全一致'; return;
     }
-    if (defaultValue && this.field.type === 'checkbox' && defaultValue.split('|').some((value: string) => !options.includes(value))) {
-      this.message = '多选默认值请使用竖线 | 分隔已有选项'; return;
+    let storedDefault = defaultValue;
+    if (defaultValue && this.field.type === 'checkbox') {
+      const parts = defaultValue.split('|');
+      if (parts.some((value: string) => !options.includes(value))) {
+        this.message = '多选默认值请使用竖线 | 分隔已有选项'; return;
+      }
+      const uniqueParts: string[] = [];
+      parts.forEach((value: string) => { if (!uniqueParts.includes(value)) { uniqueParts.push(value); } });
+      storedDefault = uniqueParts.join('|');
     }
-    const index = this.draft.fields.findIndex((entry: FormField) => entry.id === this.field.id);
+    this.field.defaultValue = storedDefault;
     const fields = this.draft.fields.slice();
     if (index >= 0) { fields[index] = this.field; } else { fields.push(this.field); }
     this.draft.fields = fields;
@@ -260,24 +299,26 @@ export struct FormsPage {
   }
 
   private async submit(): Promise<void> {
+    if (this.busy) { return; }
     for (const field of this.draft.fields) {
       const answer = this.answer(field);
       if (field.required && (field.type === 'attachment' ? answer.attachments.length === 0 : !answer.value.trim())) {
         this.message = `请填写「${field.label}」`; return;
       }
-      if (answer.value && field.type === 'date' && !isValidDate(answer.value)) {
+      if (answer.value.trim() && field.type === 'date' && !isValidDate(answer.value.trim())) {
         this.message = `「${field.label}」需要有效的 YYYY-MM-DD 日期`; return;
       }
-      if (answer.value && field.type === 'number' && !Number.isFinite(Number(answer.value))) {
+      if (answer.value.trim() && field.type === 'number' && !Number.isFinite(Number(answer.value.trim()))) {
         this.message = `「${field.label}」需要有效的数字`; return;
       }
     }
     this.busy = true;
     const response = new FormResponse();
+    const now = new Date();
     response.id = newLocalId('response');
     response.formId = this.draft.id;
     response.formTitle = this.draft.title;
-    response.submittedAt = `${localDate(new Date())} ${new Date().toTimeString().substring(0, 8)}`;
+    response.submittedAt = `${localDate(now)} ${now.toTimeString().substring(0, 8)}`;
     response.answers = this.answers;
     const next = [response].concat(this.responses);
     try {
@@ -285,7 +326,8 @@ export struct FormsPage {
       this.responses = next;
       this.message = '';
       this.mode = 'responses';
-      await this.discardDraft();
+      this.resetDraftInputs();
+      try { await this.discardDraft(); } catch (_) {}
       this.toast('回答已保存在本机');
       try { await StorageService.addHistory('forms', '提交本地表单', `${this.draft.fields.length} 个字段`); } catch (error) {}
     } catch (error) { this.message = '回答未能保存，请重试'; }
@@ -321,13 +363,15 @@ export struct FormsPage {
   }
 
   private async deleteForm(): Promise<void> {
-    const result = await this.getUIContext().getPromptAction().showDialog({
-      title: '删除表单', message: '表单定义及其本地回答将一起删除，此操作无法撤销。',
-      buttons: [{ text: '取消', color: '#66758A' }, { text: '删除', color: '#D74747' }]
-    });
-    if (result.index !== 1) { return; }
+    if (this.busy || this.loadFailed) { return; }
     this.busy = true;
     try {
+      let confirmed = false;
+      try {
+        confirmed = await LumiDialog.confirm(this.getUIContext(), '删除表单',
+          '表单定义及其本地回答将一起删除，此操作无法撤销。', '删除', '取消', true);
+      } catch { return; }
+      if (!confirmed) { return; }
       const forms = this.forms.filter((form: LocalForm) => form.id !== this.draft.id);
       const responses = this.responses.filter((response: FormResponse) => response.formId !== this.draft.id);
       if (this.draftTimer >= 0) { clearTimeout(this.draftTimer); this.draftTimer = -1; }
@@ -358,17 +402,20 @@ export struct FormsPage {
   }
 
   private async deleteResponse(): Promise<void> {
-    const result = await this.getUIContext().getPromptAction().showDialog({
-      title: '删除这份回答', message: '删除后无法恢复。',
-      buttons: [{ text: '取消', color: '#66758A' }, { text: '删除', color: '#D74747' }]
-    });
-    if (result.index !== 1) { return; }
+    if (this.busy) { return; }
+    this.busy = true;
     try {
+      let confirmed = false;
+      try {
+        confirmed = await LumiDialog.confirm(this.getUIContext(), '删除这份回答', '删除后无法恢复。', '删除', '取消', true);
+      } catch { return; }
+      if (!confirmed) { return; }
       const next = this.responses.filter((response: FormResponse) => response.id !== this.selectedResponse.id);
       await StorageService.setValue('forms.responses', JSON.stringify(next));
       this.responses = next;
       this.mode = 'responses';
     } catch (error) { this.toast('删除失败，请重试'); }
+    finally { this.busy = false; }
   }
 
   private hasUnsavedChanges(): boolean {
@@ -395,7 +442,7 @@ export struct FormsPage {
   private async goBack(): Promise<void> {
     if (this.busy) { this.toast('请等待当前操作完成'); return; }
     if (this.confirmingBack) { return; }
-    if (['edit', 'fill', 'field'].includes(this.mode)) {
+    if (['edit', 'fill', 'field'].includes(this.mode) && this.hasUnsavedChanges()) {
       try { await this.flushDraft(); } catch (_) { this.message = '草稿未能保存，请稍后再返回'; return; }
     }
     this.message = '';
@@ -427,17 +474,17 @@ export struct FormsPage {
       if (this.savedDraft) {
         Text('未完成：' + (this.savedDraft.schema.title || '未命名表单') + ' · ' + new Date(this.savedDraft.savedAt).toLocaleString()).fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
         Row({ space: 10 }) {
-          Button('继续草稿').id('forms-resume-draft').layoutWeight(1).onClick(() => this.resumeDraft())
-          Button('清除草稿').layoutWeight(1).onClick(() => { this.discardDraft().catch(() => { this.message = '清除失败'; }); })
+          Button('继续草稿').id('forms-resume-draft').layoutWeight(1).enabled(!this.busy && !this.loadFailed).onClick(() => this.resumeDraft())
+          Button('清除草稿').layoutWeight(1).enabled(!this.busy && !this.loadFailed).onClick(() => { this.discardDraft().catch(() => { this.message = '清除失败'; }); })
         }.width('100%')
       }
       Row({ space: 8 }) {
-        Button('物品登记模板').fontSize(12).layoutWeight(1).onClick(() => this.useTemplate(0))
-        Button('检查清单').fontSize(12).layoutWeight(1).onClick(() => this.useTemplate(1))
-        Button('活动报名').fontSize(12).layoutWeight(1).onClick(() => this.useTemplate(2))
+        Button('物品登记模板').fontSize(12).layoutWeight(1).enabled(!this.busy && !this.loadFailed).onClick(() => this.useTemplate(0))
+        Button('检查清单').fontSize(12).layoutWeight(1).enabled(!this.busy && !this.loadFailed).onClick(() => this.useTemplate(1))
+        Button('活动报名').fontSize(12).layoutWeight(1).enabled(!this.busy && !this.loadFailed).onClick(() => this.useTemplate(2))
       }.width('100%')
       Button('＋ 新建表单').id('forms-create').height(46).width('100%').fontSize(14)
-        .backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).onClick(() => this.createForm())
+        .backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy && !this.loadFailed).onClick(() => this.createForm())
       if (!this.ready) { LoadingProgress().width(32).height(32).color($r('app.color.brand')) }
       else if (this.visibleForms().length === 0) {
         Column({ space: 12 }) {
@@ -468,7 +515,7 @@ export struct FormsPage {
   private schemaEditor() {
     Column({ space: 18 }) {
       Text('修改会自动保存为本地草稿；长按字段可拖动排序。').fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
-      Button('复制为新表单').id('forms-duplicate').onClick(() => this.duplicateForm())
+      Button('复制为新表单').id('forms-duplicate').enabled(!this.busy && !this.loadFailed).onClick(() => this.duplicateForm())
       Column({ space: 18 }) {
         this.input('表单标题 *', this.draft.title, '给表单起个名字', (value: string) => { this.draft.title = value; })
         TextArea({ text: this.draft.description, placeholder: '表单说明（可选）' }).attributeModifier(this.descriptionScroll).height(90)
@@ -514,12 +561,12 @@ export struct FormsPage {
         Button('开始填写').id('forms-fill').height(46).layoutWeight(1).fontColor($r('app.color.brand')).backgroundColor($r('app.color.surface'))
           .enabled(!this.busy).onClick(() => this.startFill(false))
       }.width('100%')
-      Button('保存表单').id('forms-save-schema').height(50).width('100%').backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy)
+      Button('保存表单').id('forms-save-schema').height(50).width('100%').backgroundColor($r('app.color.brand')).fontColor($r('app.color.inverse_text')).enabled(!this.busy && !this.loadFailed)
         .onClick(() => this.saveSchema())
       this.exportSection()
       if (this.forms.some((form: LocalForm) => form.id === this.draft.id)) {
         Button('删除表单').id('forms-delete').height(44).width('100%').backgroundColor($r('app.color.surface'))
-          .fontColor($r('app.color.error')).enabled(!this.busy).onClick(() => this.deleteForm())
+          .fontColor($r('app.color.error')).enabled(!this.busy && !this.loadFailed).onClick(() => this.deleteForm())
       }
     }.width('100%')
   }
@@ -564,8 +611,12 @@ export struct FormsPage {
             Button(FIELD_NAMES[index], { type: ButtonType.Normal }).id('forms-type-' + type).height(36).fontSize(12).borderRadius(10)
               .backgroundColor(this.field.type === type ? $r('app.color.brand') : $r('app.color.soft_surface'))
               .fontColor(this.field.type === type ? $r('app.color.inverse_text') : $r('app.color.text_secondary'))
-              .onClick(() => { this.field.type = type; this.field.defaultValue = ''; })
-          })
+              .onClick(() => {
+                this.field.type = type;
+                this.field.defaultValue = '';
+                if (!['radio', 'checkbox', 'select'].includes(type)) { this.optionsText = ''; }
+              })
+          }, (type: string): string => type)
         }.width('100%')
         this.input('字段说明', this.field.description, '帮助填写者理解这个字段', (value: string) => { this.field.description = value; })
         Row() {
@@ -606,7 +657,7 @@ export struct FormsPage {
             }.width('100%')
           }.id('forms-choice-' + field.label + '-' + option).padding(13).width('100%').backgroundColor($r('app.color.soft_surface')).borderRadius(12)
             .onClick(() => { if (field.type === 'checkbox') { this.toggleChoice(field, option); } else { this.setAnswer(field, option); } })
-        })
+        }, (option: string, optIndex: number): string => field.id + ':' + optIndex.toString() + ':' + option)
       } else if (field.type === 'select') {
         Select(field.options.map((option: string): SelectOption => { return { value: option }; }))
           .value(this.answer(field).value || '请选择').width('100%').height(46).backgroundColor($r('app.color.soft_surface'))
@@ -618,7 +669,7 @@ export struct FormsPage {
               .fontColor(Number(this.answer(field).value) >= rating ? $r('app.color.brand') : $r('app.color.text_secondary'))
               .backgroundColor($r('app.color.soft_surface')).accessibilityText(`${rating} 分`)
               .onClick(() => this.setAnswer(field, `${rating}`))
-          })
+          }, (rating: number): string => field.id + ':r:' + rating.toString())
         }
       } else if (field.type === 'attachment') {
         Button('＋ 选择本地附件').height(42).fontSize(13).backgroundColor($r('app.color.brand_soft'))
@@ -626,7 +677,7 @@ export struct FormsPage {
         ForEach(this.answer(field).attachments, (attachment: LocalAttachment) => {
           Row({ space: 8 }) {
             Text(attachment.name).fontSize(12).fontColor($r('app.color.text_primary')).layoutWeight(1)
-            Button('移除').fontSize(11).height(30).backgroundColor($r('app.color.soft_surface')).fontColor($r('app.color.error'))
+            Button('移除').fontSize(11).height(32).backgroundColor($r('app.color.soft_surface')).fontColor($r('app.color.error'))
               .onClick(() => {
                 this.answers = this.answers.map((answer: FieldAnswer) => {
                   if (answer.fieldId === field.id) { answer.attachments = answer.attachments.filter((entry: LocalAttachment) => entry.id !== attachment.id); }
@@ -644,7 +695,7 @@ export struct FormsPage {
         }.width('100%')
       } else {
         TextInput({ text: this.answer(field).value, placeholder: field.type === 'number' ? '请输入数字' : '请填写' }).id('forms-answer-' + field.label)
-          .height(46).type(field.type === 'number' ? InputType.Number : InputType.Normal)
+          .height(46).type(field.type === 'number' ? InputType.NUMBER_DECIMAL : InputType.Normal)
           .backgroundColor($r('app.color.soft_surface')).borderRadius(13).onChange((value: string) => this.setAnswer(field, value))
       }
     }.width('100%').padding(20).backgroundColor($r('app.color.surface')).borderRadius(20).alignItems(HorizontalAlign.Start)
@@ -698,7 +749,9 @@ export struct FormsPage {
   }
 
   private async shareFormSummaryToLexiNote(): Promise<void> {
-    if (this.busy || !this.draft.title.trim()) { this.toast('请先填写表单标题'); return; }
+    if (this.busy) { return; }
+    if (!this.draft.title.trim()) { this.toast('请先填写表单标题'); return; }
+    this.busy = true;
     try {
       const list = this.formResponses(this.draft.id);
       const md = EcosystemBridge.buildFormSummaryMarkdown(this.draft, list);
@@ -706,11 +759,12 @@ export struct FormsPage {
       this.toast('表单汇总笔记已生成，可在分享面板选择「知萤」');
     } catch (error) {
       this.toast((error as Error).message || '暂时无法打开系统分享面板');
-    }
+    } finally { this.busy = false; }
   }
 
   private async shareResponseToLexiNote(): Promise<void> {
     if (this.busy || !this.selectedResponse.id) { return; }
+    this.busy = true;
     try {
       const md = EcosystemBridge.buildFormResponseMarkdown(this.draft, this.selectedResponse);
       const title = `${this.selectedResponse.formTitle || this.draft.title || '表单'}_回答记录`;
@@ -718,7 +772,7 @@ export struct FormsPage {
       this.toast('回答记录笔记已生成，可在分享面板选择「知萤」');
     } catch (error) {
       this.toast((error as Error).message || '暂时无法打开系统分享面板');
-    }
+    } finally { this.busy = false; }
   }
 
   @Builder
