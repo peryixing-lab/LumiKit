@@ -16,7 +16,7 @@
   <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.LumiKit&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-Huawei%20AppGallery-CF0A2C?style=flat-square" alt="Huawei AppGallery" /></a>
   <a href="https://github.com/peryixing-lab/LumiKit/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LumiKit?style=flat-square&label=Release&color=2563EB" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/HarmonyOS-API%2026%20%C2%B7%20Zero%20Network-111111?style=flat-square" alt="HarmonyOS API 26 Zero Network" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg?style=flat-square" alt="MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -142,4 +142,6 @@ Open the repository root in **DevEco Studio**, wait for sync to complete, and ru
 
 ## License
 
-This project is open-sourced under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). Original licenses of third-party dependencies and system components remain unaffected.
+This project is licensed under [MITNC-1.0](LICENSE). Original licenses of third-party dependencies and system components remain unaffected.
+
+The license excludes Anthropic and the other parties defined in Section 2. Redistributors must retain the copyright and permission notices and Section 2.

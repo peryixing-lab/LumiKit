@@ -16,7 +16,7 @@
   <a href="https://appgallery.huawei.com/app/detail?id=com.lovexjy.LumiKit&channelId=SHARE&source=appshare"><img src="https://img.shields.io/badge/AppGallery-%E5%8D%8E%E4%B8%BA%E5%BA%94%E7%94%A8%E5%B8%82%E5%9C%BA-CF0A2C?style=flat-square" alt="华为应用市场" /></a>
   <a href="https://github.com/peryixing-lab/LumiKit/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/LumiKit?style=flat-square&label=Release&color=2563EB" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/HarmonyOS-API%2026%20%C2%B7%20Zero%20Network-111111?style=flat-square" alt="HarmonyOS API 26 Zero Network" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square" alt="GPL-3.0 License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg?style=flat-square" alt="MITNC-1.0" /></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <a href="#安装与使用">安装与使用</a> ·
   <a href="#从源码构建与测试">源码构建</a> ·
   <a href="#项目结构">项目结构</a> ·
-  <a href="#开源协议">开源协议</a>
+  <a href="#许可协议">许可协议</a>
 </p>
 
 ---
@@ -150,6 +150,8 @@
 
 ---
 
-## 开源协议
+## 许可协议
 
-本项目采用 [GNU General Public License v3.0（GPL-3.0）](LICENSE) 开源，第三方依赖及系统组件的原有许可证不受影响。
+本项目采用 [MITNC-1.0](LICENSE)，第三方依赖及系统组件的原有许可证不受影响。
+
+该许可不向 Anthropic 及第 2 条列明的其他主体授予权利。再分发时须保留版权声明、许可声明和第 2 条。
