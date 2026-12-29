@@ -538,7 +538,6 @@ struct Index {
   private async restore(): Promise<void> {
     if (this.profileBusy) { return; }
     this.profileBusy = true;
-    let src: fs.File | undefined = undefined;
     let tempPath = '';
     try {
       const uris = await new picker.DocumentViewPicker(this.context()).select({ fileSuffixFilters: ['集萤备份|.lumibak,.json'], maxSelectNumber: 1 });
@@ -551,13 +550,15 @@ struct Index {
       const ext = isLumibak ? '.lumibak' : (lowerUri.endsWith('.json') ? '.json' : '');
       if (!ext) { throw new Error('仅支持恢复 .lumibak 或 .json 格式的集萤备份'); }
       const maxBytes = isLumibak ? (1024 * 1024 * 1024 + 8 * 1024 * 1024 + 13) : FileService.MAX_TEXT_BYTES;
-      src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
-      const stat = fs.statSync(src.fd);
-      if (stat.size <= 0 || stat.size > maxBytes) { throw new Error('备份文件为空或超出大小限制'); }
-      tempPath = this.context().cacheDir + '/lumi_restore_' + Date.now().toString() + ext;
-      fs.copyFileSync(src.fd, tempPath);
-      try { fs.closeSync(src.fd); } catch {}
-      src = undefined;
+      const src: fs.File = await fs.open(uris[0], fs.OpenMode.READ_ONLY);
+      try {
+        const stat: fs.Stat = await fs.stat(src.fd);
+        if (stat.size <= 0 || stat.size > maxBytes) { throw new Error('备份文件为空或超出大小限制'); }
+        tempPath = this.context().cacheDir + '/lumi_restore_' + Date.now().toString() + ext;
+        await fs.copyFile(src.fd, tempPath);
+      } finally {
+        try { await fs.close(src); } catch {}
+      }
       let detail = '旧版资料备份不包含附件。';
       if (isLumibak) {
         const manifest = await PortableBackup.inspect(this.context(), tempPath);
@@ -578,8 +579,7 @@ struct Index {
       this.backupStatus = '恢复完成'; this.toast('资料已恢复');
     } catch (error) { this.toast((error as Error).message || '备份恢复失败'); }
     finally {
-      if (src) { try { fs.closeSync(src.fd); } catch {} }
-      if (tempPath) { try { fs.unlinkSync(tempPath); } catch {} }
+      if (tempPath) { try { await fs.unlink(tempPath); } catch {} }
       this.profileBusy = false;
     }
   }

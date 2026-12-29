@@ -283,8 +283,8 @@ export struct LumiPdfProtectPage {
         bufferSize: 25 * 1024 * 1024
       });
       const target = this.ctx().cacheDir + '/lumi_sig_' + Date.now().toString() + '.png';
-      const file = fs.openSync(target, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try { fs.writeSync(file.fd, bytes); } finally { fs.closeSync(file); }
+      const file: fs.File = await fs.open(target, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try { await fs.write(file.fd, bytes); } finally { await fs.close(file); }
       this.removeSignatureFile();
       this.sigPath = target;
       this.signingPadOpen = false;
